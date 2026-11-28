@@ -10,6 +10,15 @@ Official implementation of **LittleBit** (NeurIPS 2025) and **LittleBit-2** (ICM
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=SamsungLabs%2FLittleBit&amp;type=date&amp;legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left&amp;theme=dark">
+    <img src="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left" alt="GitHub stars for SamsungLabs/LittleBit over time">
+  </picture>
+</a>
+
 ## Papers
 
 **LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment** *(ICML 2026)*<br>
@@ -182,11 +191,13 @@ If you find this work useful, please cite:
 ```
 
 ```bibtex
-@inproceedings{lee2025littlebit,
-  title={LittleBit: Ultra Low-Bit Quantization via Latent Factorization},
+@article{lee2026littlebit,
+  title={LittleBit: Ultra low-bit quantization via latent factorization},
   author={Lee, Banseok and Kim, Dongkyu and You, Youngcheon and Kim, Youngmin},
-  booktitle={Advances in Neural Information Processing Systems},
-  year={2025}
+  journal={Advances in Neural Information Processing Systems},
+  volume={38},
+  pages={116379--116411},
+  year={2026}
 }
 ```
 
