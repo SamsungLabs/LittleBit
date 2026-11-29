@@ -1,13 +1,25 @@
 import torch
 
 
+_SIGN_CONSTS = {}
+
+
+def _binarize(x):
+    # sign() with 0 -> +1 in two kernels; cached constants avoid per-call fills,
+    # and no bool-mask setitem (nonzero + host sync on MPS)
+    key = (x.dtype, x.device)
+    consts = _SIGN_CONSTS.get(key)
+    if consts is None:
+        consts = _SIGN_CONSTS[key] = (torch.tensor(-1.0, dtype=x.dtype, device=x.device),
+                                      torch.tensor(1.0, dtype=x.dtype, device=x.device))
+    return torch.where(x < 0, consts[0], consts[1])
+
+
 class _STEBinary(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
         ctx.save_for_backward(x)
-        y = x.sign()
-        y[y == 0] = 1
-        return y
+        return _binarize(x)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -22,9 +34,7 @@ class _SmoothSign(torch.autograd.Function):
     def forward(ctx, x, alpha=100):
         ctx.alpha = alpha
         ctx.save_for_backward(x)
-        y = x.sign()
-        y[y == 0] = 1
-        return y
+        return _binarize(x)
 
     @staticmethod
     def backward(ctx, grad_output):
