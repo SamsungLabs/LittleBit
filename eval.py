@@ -3,7 +3,7 @@ import argparse
 import json
 import torch
 import torch._dynamo
-import torch.nn as nn
+import torch.nn.functional as F
 from lm_eval import evaluator
 from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -66,19 +66,18 @@ def evaluate_model(
             nlls = []
             device = accelerator.device if accelerator else next(model.parameters()).device
 
-            # Loop over chunks
-            for i in tqdm(range(nsamples), disable=not (accelerator is None or accelerator.is_local_main_process)):
-                batch = testenc[:, (i * seqlen):((i + 1) * seqlen)].to(device)
+            # Loop over chunks, batch_size chunks per forward
+            for i in tqdm(range(0, nsamples, batch_size),
+                          disable=not (accelerator is None or accelerator.is_local_main_process)):
+                bs = min(batch_size, nsamples - i)
+                batch = testenc[:, (i * seqlen):((i + bs) * seqlen)].view(bs, seqlen).to(device)
                 outputs = model(batch, use_cache=False)
                 logits = outputs.logits if hasattr(outputs, "logits") else outputs["logits"]
 
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = batch[:, 1:].contiguous()
-
-                loss_fct = nn.CrossEntropyLoss()
-                loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
-                neg_log_likelihood = loss.float() * (seqlen - 1)
-                nlls.append(neg_log_likelihood)
+                # Shift the labels rather than the logits, so the (bs, seqlen, vocab) logits are not copied
+                labels = F.pad(batch[:, 1:], (0, 1), value=-100)
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1), reduction="none")
+                nlls.append(loss.float().sum())
 
             ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * (seqlen - 1)))
             out_msg = f"[{dataset}] PPL = {ppl.item():.4f}"
