@@ -258,7 +258,7 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     return final_state_dict, True
 
 
-def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str = "auto"):
+def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str = "auto", fold: bool = True):
     """
     Loads a pre-quantized model from a directory.
     Replaces `modeling.py` usage with dynamic `AutoModel` patching.
@@ -268,6 +268,7 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         quant_args: Namespace containing quantization parameters (quant_func, eff_bit, etc.)
         torch_dtype: Data type for model parameters
         device: Target device (default: "auto")
+        fold: Merge scales into the binary factors for faster inference (default: True)
     """
     if not os.path.isdir(model_path):
         raise ValueError(f"Model path must be a directory: {model_path}")
@@ -366,6 +367,11 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
                     if param is not None:
                         param.data = module.quant_func(param.data)
                 module._binarized = True
+
+    if fold:
+        for module in model.modules():
+            if isinstance(module, LittleBitLinear):
+                module.fold_for_inference()
 
     # Ensure head is correct dtype
     if hasattr(model, 'lm_head') and model.lm_head is not None:

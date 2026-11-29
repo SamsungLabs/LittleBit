@@ -1,6 +1,7 @@
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from quantization.utils.binary_packer import binary_packer
 
@@ -28,6 +29,8 @@ class LittleBitLinear(nn.Module):
 
         # Flag to track if weights are binarized to int8 for inference
         self._binarized = False
+        # Set by fold_for_inference(); forward then runs two dense matmuls
+        self._folded = False
 
         eff_bit_target = eff_bit
 
@@ -101,6 +104,10 @@ class LittleBitLinear(nn.Module):
         seqlen.append(self.out_features)
         hidden_output_dim = tuple(seqlen)
         x = x.view(-1, hidden_dim)
+
+        if self._folded:
+            y = F.linear(F.linear(x, self.W_in), self.W_out, self.bias)
+            return y.reshape(hidden_output_dim)
 
         # Compute main forward pass
         y = self._compute_forward(x, self.V, self.U, self.v2, self.v1, self.u2, self.u1)
@@ -371,11 +378,50 @@ class LittleBitLinear(nn.Module):
         v_component = (sqrt_S0 * Vh[:1, :]).contiguous()
         return u_component, v_component
 
+    @torch.no_grad()
+    def fold_for_inference(self):
+        """Merge the scale vectors into the binary factors for inference.
+
+        W ~= diag(u1) U diag(u2 * v1) V diag(v2), so the layer becomes two dense
+        matmuls (one each for main + residual, stacked along split_dim). The packed
+        bits are kept so state_dict() still saves the original format.
+        """
+        if self._folded:
+            return
+        dtype = self.V.dtype
+        if dtype == torch.float16:
+            # Keep the overflow-safe fp16 path
+            return
+
+        def fold(V, U, v2, v1, u2, u1):
+            Vq = self.quantize(V.float())
+            Uq = self.quantize(U.float())
+            return v1.float().t() * Vq * v2.float(), u1.float().t() * Uq * u2.float()
+
+        suffixes = ["", "_R"] if self.residual else [""]
+        names = ["V", "U", "v2", "v1", "u2", "u1"]
+        folded = [fold(*(getattr(self, n + sfx) for n in names)) for sfx in suffixes]
+
+        self._packed_cache = self.pack_weights()
+        W_in = torch.cat([f[0] for f in folded], dim=0).to(dtype)
+        W_out = torch.cat([f[1] for f in folded], dim=1).to(dtype)
+        del folded
+
+        for sfx in suffixes:
+            delattr(self, "U" + sfx)
+            delattr(self, "V" + sfx)
+        self.register_buffer("W_in", W_in, persistent=False)
+        self.register_buffer("W_out", W_out, persistent=False)
+        self._folded = True
+
     def pack_weights(self, *args, **kwargs):
         """
         Pack binary weights. Shapes are converted to tensors to ensure
         the state_dict contains only tensors.
         """
+        if self._folded:
+            return dict(self._packed_cache)
+
         packed_data = {}
 
         # Helper function to binarize and pack a parameter
