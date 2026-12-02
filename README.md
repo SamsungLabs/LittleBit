@@ -2,68 +2,50 @@
 
 # The LittleBit Project
 
-### Sub-1-Bit LLM Compression via Latent Factorization
+**Sub-1-Bit LLM Compression via Latent Factorization**
 
-Official implementation of **LittleBit** (NeurIPS 2025) and **LittleBit-2** (ICML 2026).
+Official implementation of **LittleBit** from NeurIPS 2025 and **LittleBit-2** from ICML 2026.
 
 </div>
 
 ---
 
-## Star History
-
-<a href="https://www.star-history.com/?repos=SamsungLabs%2FLittleBit&amp;type=date&amp;legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left&amp;theme=dark">
-    <img src="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left" alt="GitHub stars for SamsungLabs/LittleBit over time">
-  </picture>
-</a>
-
 ## Papers
 
-**LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment** *(ICML 2026)*<br>
+**LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment**, ICML 2026<br>
 Banseok Lee, Youngmin Kim<br>
 [![arXiv](https://img.shields.io/badge/arXiv-2603.00042-b31b1b.svg)](https://arxiv.org/abs/2603.00042)
 [![ICML](https://img.shields.io/badge/ICML-2026-blue.svg)](https://icml.cc/)
 
-**LittleBit: Ultra Low-Bit Quantization via Latent Factorization** *(NeurIPS 2025)*<br>
-Banseok Lee*, Dongkyu Kim*, Youngcheon You, Youngmin Kim<br>
+**LittleBit: Ultra Low-Bit Quantization via Latent Factorization**, NeurIPS 2025<br>
+Banseok Lee\*, Dongkyu Kim\*, Youngcheon You, Youngmin Kim<br>
+\*Equal contribution.<br>
 [![arXiv](https://img.shields.io/badge/arXiv-2506.13771-b31b1b.svg)](https://arxiv.org/abs/2506.13771)
 [![NeurIPS](https://img.shields.io/badge/NeurIPS-2025-blue.svg)](https://neurips.cc/)
 
 ---
 
-## Abstract
+## Overview
 
-**LittleBit** compresses large language models into the sub-1-bit regime by factorizing each dense weight matrix into low-rank latent factors, binarizing those factors, and restoring magnitude information through lightweight learned scales. This enables extreme compression, including the 0.1 bits-per-weight setting, while preserving the original model architecture at inference time.
+**LittleBit** compresses large language models down to 0.1 bits per weight. It factorizes each dense weight matrix into low-rank latent factors, binarizes those factors with `SmoothSign` during quantization-aware training, and restores magnitude through learned vector scales. Optional residual factorization decomposes the approximation error with a second binary factor pair.
 
-**LittleBit-2** improves this recipe by addressing latent geometry misalignment in the initialization stage. It applies Internal Latent Rotation with Joint Iterative Quantization (Joint-ITQ), aligning the SVD-derived latent factors with the binary hypercube before QAT. LittleBit-2 initialization is available as an opt-in (`--use_itq`) and produces no additional inference overhead.
+**LittleBit-2** aligns the SVD-derived factors to the binary hypercube before training through joint iterative quantization. Pass `--use_itq True` to enable LittleBit-2 initialization with no change to the deployed layer or inference cost.
 
----
+## Supported models
 
-## Highlights
-
-- **Sub-1-bit compression:** Designed for 1.0 to 0.1 bits per weight.
-- **LittleBit-2 opt-in:** Enable Joint-ITQ initialization with `--use_itq` for improved latent geometry alignment.
-- **No inference-time change:** LittleBit-2 modifies initialization only; the deployed factorized layer remains the same.
-- **QAT-friendly:** Supports Quantization-Aware Training with SmoothSign and optional residual factorization.
-
-## Supported Models
-
-The codebase currently supports:
+LittleBit supports these model families:
 
 - OPT
-- Llama and Llama 2/3
+- Llama, Llama 2, and Llama 3
 - Phi-4
-- Qwen2.5 and QwQ
+- Qwen2.5, QwQ, and Qwen3
 - Gemma 2 and Gemma 3
-- Qwen3
 
 ---
 
-## Installation
+## Install dependencies
 
-We recommend Python 3.12.
+Create a Python 3.12 environment and install the dependencies in the order below so the CUDA wheel for PyTorch is not overwritten.
 
 ```bash
 conda create -n littlebit python=3.12
@@ -72,134 +54,103 @@ conda activate littlebit
 # Install CUDA toolkit. Adjust the CUDA version if needed.
 conda install nvidia/label/cuda-12.4.1::cuda-toolkit -c nvidia/label/cuda-12.4.1
 
-# Install PyTorch.
-pip install torch==2.8.0+cu124 torchvision==0.23.0+cu124 torchaudio==2.8.0+cu124 --index-url https://download.pytorch.org/whl/cu124
-
-# Install dependencies.
+# Install base requirements first, then install the matching CUDA PyTorch build and training packages.
 pip install -r requirements.txt
+pip install torch==2.8.0+cu124 torchvision==0.23.0+cu124 torchaudio==2.8.0+cu124 \
+	--index-url https://download.pytorch.org/whl/cu124
+pip install "transformers==4.51.*" deepspeed wandb
 ```
 
 > [!IMPORTANT]
-> For reproducing the paper results, use `transformers` 4.51.x. Newer `transformers` releases may change model internals or evaluation behavior.
-
-```bash
-pip install "transformers==4.51.*"
-```
+> Pin `transformers` to `4.51.*` to reproduce the paper results and keep Phi attention patching compatible.
 
 ---
 
-## Usage
+## Train a model
 
-### Training
-
-Train a model with Quantization-Aware Training. By default, `LittleBitLinear` uses the original SVD-only initialization. To enable LittleBit-2 (Joint-ITQ), pass `--use_itq True`.
-
-**Single GPU**
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python -m main \
-    --model_id meta-llama/Llama-2-7b-hf \
-    --dataset c4_wiki \
-    --save_dir ./outputs/Llama-2-7b-LittleBit-2 \
-    --num_train_epochs 5.0 \
-    --per_device_train_batch_size 4 \
-    --lr 4e-05 \
-    --warmup_ratio 0.02 \
-    --report wandb \
-    --quant_func SmoothSign \
-    --quant_mod LittleBitLinear \
-    --residual True \
-    --eff_bit 1.0 \
-    --kv_factor 1.0 \
-    --min_split_dim 8 \
-    --l2l_loss_scale 10.0
-
-# Opt-in to LittleBit-2 initialization
-# --use_itq True
-```
-
-**Multi-GPU with DeepSpeed**
+Run quantization-aware training with DeepSpeed. By default, `LittleBitLinear` uses LittleBit SVD initialization. On the first run, `main.py` tokenizes and caches the dataset under `--data_root`.
 
 ```bash
 deepspeed --num_gpus=4 main.py \
-    --model_id meta-llama/Llama-2-7b-hf \
-    --dataset c4_wiki \
-    --save_dir ./outputs/Llama-2-7b-LittleBit-2 \
-    --ds_config_path configs/zero3.json \
-    --num_train_epochs 5.0 \
-    --per_device_train_batch_size 4 \
-    --lr 4e-05 \
-    --report wandb \
-    --quant_func SmoothSign \
-    --quant_mod LittleBitLinear \
-    --residual True \
-    --eff_bit 1.0 \
-    --kv_factor 1.0 \
-    --min_split_dim 8
+	--model_id meta-llama/Llama-2-7b-hf \
+	--dataset c4_wiki \
+	--save_dir ./outputs \
+	--f_name Llama-2-7b-LittleBit \
+	--ds_config_path configs/zero3.json \
+	--num_train_epochs 5.0 \
+	--per_device_train_batch_size 4 \
+	--lr 4e-05 \
+	--warmup_ratio 0.02 \
+	--l2l_loss_scale 10.0 \
+	--report wandb \
+	--quant_func SmoothSign \
+	--quant_mod LittleBitLinear \
+	--residual True \
+	--eff_bit 1.0 \
+	--kv_factor 1.0 \
+	--min_split_dim 8
 ```
 
-### Evaluation
+Adjust the command for common setups:
 
-Evaluate a local checkpoint or a model hosted on the Hugging Face Hub.
+- To enable LittleBit-2 joint iterative quantization initialization, pass `--use_itq True`.
+- To train on a single GPU, set `--num_gpus=1` and omit `--ds_config_path`.
+- To target a sub-1-bit budget such as 0.1 bits per weight, set `--eff_bit 0.1`.
+- To log locally without Weights & Biases, set `--report tensorboard`.
 
-```bash
-# From a local directory
-CUDA_VISIBLE_DEVICES=0 python eval.py \
-    --model_id ./outputs/Llama-2-7b-LittleBit-2 \
-    --seqlen 2048 \
-    --ppl_task wikitext2,c4 \
-    --zeroshot_task boolq,piqa,hellaswag,winogrande,arc_easy,arc_challenge,openbookqa
+## Evaluate a checkpoint
 
-# From the Hugging Face Hub
-CUDA_VISIBLE_DEVICES=0 python eval.py \
-    --model_id username/littlebit-llama-7b-0.1bpw \
-    --seqlen 2048 \
-    --ppl_task wikitext2
-```
-
-### Legacy Checkpoints
-
-Older checkpoints may not include `littlebit_config.json`. In that case, pass the quantization arguments explicitly:
+Evaluate a trained checkpoint on perplexity and zero-shot benchmarks. `eval.py` reads `littlebit_config.json` from the checkpoint directory automatically.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python eval.py \
-    --model_id ./outputs/Legacy-Llama-2-7b \
-    --quant_func SmoothSign \
-    --quant_mod LittleBitLinear \
-    --split_dim 1024
+	--model_id ./outputs/Llama-2-7b-LittleBit \
+	--seqlen 2048 \
+	--ppl_task wikitext2,c4 \
+	--zeroshot_task boolq,piqa,hellaswag,winogrande,arc_easy,arc_challenge,openbookqa
 ```
 
-Parameter loading priority:
+Adjust `eval.py` for baseline or older checkpoints:
 
-1. Explicit CLI arguments
-2. `littlebit_config.json` in the model directory
-3. `config.json` fallback for older checkpoints
+- To evaluate an unquantized Hugging Face model as a baseline, pass `--fp_eval True` and set `--model_id` to the base model repository.
+- When an older checkpoint lacks `littlebit_config.json` and quantization entries in `config.json`, pass `--quant_func`, `--eff_bit`, `--residual`, and `--kv_factor` explicitly.
 
 ---
 
-## Citation
+## Cite this work
 
-If you find this work useful, please cite:
+Use the following BibTeX entries to cite LittleBit-2 and LittleBit:
 
 ```bibtex
 @inproceedings{lee2026littlebit2,
-  title={LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment},
-  author={Lee, Banseok and Kim, Youngmin},
-  booktitle={Proceedings of the 43rd International Conference on Machine Learning},
-  year={2026}
+	title={{LittleBit-2}: Maximizing the Spectral Energy Gain in Sub-1-Bit {LLMs} via Latent Geometry Alignment},
+	author={Lee, Banseok and Kim, Youngmin},
+	booktitle={Proceedings of the 43rd International Conference on Machine Learning},
+	year={2026}
 }
 ```
 
 ```bibtex
-@article{lee2026littlebit,
-  title={LittleBit: Ultra low-bit quantization via latent factorization},
-  author={Lee, Banseok and Kim, Dongkyu and You, Youngcheon and Kim, Youngmin},
-  journal={Advances in Neural Information Processing Systems},
-  volume={38},
-  pages={116379--116411},
-  year={2026}
+@article{lee2025littlebit,
+	title={{LittleBit}: Ultra Low-Bit Quantization via Latent Factorization},
+	author={Lee, Banseok and Kim, Dongkyu and You, Youngcheon and Kim, Youngmin},
+	journal={Advances in Neural Information Processing Systems},
+	volume={38},
+	pages={116379--116411},
+	year={2025}
 }
 ```
+
+## Star history
+
+<div align="center">
+<a href="https://www.star-history.com/?repos=SamsungLabs%2FLittleBit&amp;type=date&amp;legend=top-left">
+	<picture>
+		<source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left&amp;theme=dark">
+		<img src="https://api.star-history.com/chart?repos=SamsungLabs/LittleBit&amp;type=date&amp;legend=top-left" alt="GitHub stars for SamsungLabs/LittleBit over time">
+	</picture>
+</a>
+</div>
 
 ## License
 
