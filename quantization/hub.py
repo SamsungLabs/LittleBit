@@ -184,6 +184,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         pretrained_model_name_or_path: str,
         torch_dtype: torch.dtype = torch.bfloat16,
         device: str = "auto",
+        fold: bool = True,
         **kwargs,
     ) -> "LittleBitModel":
         """
@@ -256,6 +257,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             quant_args=quant_args,
             torch_dtype=torch_dtype,
             device=device,
+            fold=fold,
         )
 
         # Load base model info (Optional)
