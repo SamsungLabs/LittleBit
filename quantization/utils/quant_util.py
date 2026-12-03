@@ -349,29 +349,25 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
     gc.collect()
 
     # 4. Post-Process (Binarization Flag & casting)
+    for param in model.parameters():
+        if param.device.type != 'meta' and param.is_floating_point() and param.dtype != torch_dtype:
+            param.data = param.data.to(torch_dtype)
+
     if was_unpacked:
         print("INFO: Setting modules to binarized inference mode.")
         for module in model.modules():
             if isinstance(module, LittleBitLinear):
                 module._binarized = True
     else:
-        print(f"INFO: Legacy format. Casting params to {torch_dtype}...")
-        for param in model.parameters():
-            if param.dtype != torch_dtype:
-                param.data = param.data.to(torch_dtype)
+        print(f"INFO: Legacy format. Binarizing latent factors ({torch_dtype})...")
         # Binarize latent factors once so forward() doesn't re-sign them every call
         for module in model.modules():
             if isinstance(module, LittleBitLinear):
                 for name in ("U", "V", "U_R", "V_R"):
                     param = getattr(module, name, None)
-                    if param is not None:
+                    if param is not None and param.device.type != 'meta':
                         param.data = module.quant_func(param.data)
                 module._binarized = True
-
-    if fold:
-        for module in model.modules():
-            if isinstance(module, LittleBitLinear):
-                module.fold_for_inference()
 
     # Ensure head is correct dtype
     if hasattr(model, 'lm_head') and model.lm_head is not None:
@@ -387,6 +383,11 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
                 new_param = nn.Parameter(torch.zeros_like(param, device="cpu", dtype=torch_dtype),
                                          requires_grad=param.requires_grad)
                 setattr(module, param_name, new_param)
+
+    if fold:
+        for module in model.modules():
+            if isinstance(module, LittleBitLinear):
+                module.fold_for_inference()
 
     # 5. Move to device
     if device == "auto":

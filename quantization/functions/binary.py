@@ -7,6 +7,12 @@ _SIGN_CONSTS = {}
 def _binarize(x):
     # sign() with 0 -> +1 in two kernels; cached constants avoid per-call fills,
     # and no bool-mask setitem (nonzero + host sync on MPS)
+    if torch.compiler.is_compiling() or type(x) not in (torch.Tensor, torch.nn.Parameter):
+        return torch.where(
+            x < 0,
+            torch.tensor(-1.0, dtype=x.dtype, device=x.device),
+            torch.tensor(1.0, dtype=x.dtype, device=x.device),
+        )
     key = (x.dtype, x.device)
     consts = _SIGN_CONSTS.get(key)
     if consts is None:

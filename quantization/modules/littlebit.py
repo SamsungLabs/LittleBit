@@ -100,14 +100,13 @@ class LittleBitLinear(nn.Module):
         return num / (a * b)
 
     def forward(self, x):
+        if self._folded:
+            return F.linear(F.linear(x, self.W_in), self.W_out, self.bias)
+
         *seqlen, hidden_dim = x.shape
         seqlen.append(self.out_features)
         hidden_output_dim = tuple(seqlen)
         x = x.view(-1, hidden_dim)
-
-        if self._folded:
-            y = F.linear(F.linear(x, self.W_in), self.W_out, self.bias)
-            return y.reshape(hidden_output_dim)
 
         # Compute main forward pass
         y = self._compute_forward(x, self.V, self.U, self.v2, self.v1, self.u2, self.u1)
@@ -402,7 +401,7 @@ class LittleBitLinear(nn.Module):
         names = ["V", "U", "v2", "v1", "u2", "u1"]
         folded = [fold(*(getattr(self, n + sfx) for n in names)) for sfx in suffixes]
 
-        self._packed_cache = self.pack_weights()
+        self._packed_cache = {k: v.cpu() for k, v in self.pack_weights().items()}
         W_in = torch.cat([f[0] for f in folded], dim=0).to(dtype)
         W_out = torch.cat([f[1] for f in folded], dim=1).to(dtype)
         del folded
