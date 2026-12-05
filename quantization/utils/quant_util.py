@@ -279,7 +279,7 @@ class _EmbeddingClones(TorchFunctionMode):
         result = func(*args, **kwargs)
         if func in (torch.clone, torch.Tensor.clone):
             source = args[0] if args else kwargs.get("input")
-            if source is self.source:
+            if isinstance(source, torch.Tensor) and source.dtype == self.source.dtype and source.is_set_to(self.source):
                 self.clones.append(result)
         return result
 

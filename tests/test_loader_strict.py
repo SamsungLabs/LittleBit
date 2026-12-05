@@ -208,13 +208,16 @@ def test_torchscript_loads_embedding_only_checkpoint(tmp_path, model_cls):
         torch.testing.assert_close(loaded(tokens)[0], reference(tokens)[0])
 
 
-def test_registered_delegating_model_loads_torchscript_clone(tmp_path):
+@pytest.mark.parametrize("clone_detached_embedding", [False, True])
+def test_registered_delegating_model_loads_torchscript_clone(tmp_path, clone_detached_embedding):
     class DelegatingLlama(LlamaForCausalLM):
         def tie_weights(self):
             return super().tie_weights()
 
         def _tie_weights(self):
             self.lm_head.out_features = self.config.vocab_size
+            if clone_detached_embedding:
+                self.lm_head.weight = torch.nn.Parameter(self.get_input_embeddings().weight.detach().clone())
 
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
     _update_config(tmp_path / "config.json", torchscript=True)
