@@ -11,26 +11,26 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import LlamaForCausalLM, Qwen3ForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from quantization.hub import LittleBitModel  # noqa: E402
+from quantization.hub import LittleBitConfig, LittleBitModel  # noqa: E402
 from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
 
 QUANT_KEYS = ["quant_func", "eff_bit", "split_dim", "residual", "kv_factor", "min_split_dim", "quant_mod", "use_itq",
               "itq_n_iter"]
 
 
-def _save_checkpoint(save_dir, tie_word_embeddings=False):
+def _save_checkpoint(save_dir, tie_word_embeddings=False, model_cls=LlamaForCausalLM):
     torch.manual_seed(0)
-    config = LlamaConfig(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
-                         num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64,
-                         tie_word_embeddings=tie_word_embeddings)
+    config = model_cls.config_class(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                                    num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                                    max_position_embeddings=64, tie_word_embeddings=tie_word_embeddings)
     args = argparse.Namespace(quant_func="STEBinary", quant_mod="LittleBitLinear", residual=False, split_dim=1024,
                               eff_bit=1.0, kv_factor=1.0, min_split_dim=8, use_itq=False, itq_n_iter=50,
                               model_id="tiny")
-    model = apply_littlebit_patch(LlamaForCausalLM(config).float(), args, do_train=True)
+    model = apply_littlebit_patch(model_cls(config).float(), args, do_train=True)
     quant = {k: getattr(args, k) for k in QUANT_KEYS}
     with open(os.path.join(save_dir, "littlebit_config.json"), "w") as f:
         json.dump(quant, f)
@@ -42,6 +42,10 @@ def _save_checkpoint(save_dir, tie_word_embeddings=False):
 
 def _load(path, **kwargs):
     return LittleBitModel.from_pretrained(str(path), torch_dtype=torch.float32, device="cpu", **kwargs)
+
+
+def _update_config(path, **fields):
+    path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
 
 
 def _drop_keys(path, prefix):
@@ -64,8 +68,10 @@ def test_complete_checkpoint_loads(tmp_path, tie_word_embeddings):
         assert torch.isfinite(model(torch.randint(0, 128, (1, 8))).logits).all()
 
 
-def test_missing_parameters_raise_and_list_every_key(tmp_path):
-    _save_checkpoint(tmp_path)
+@pytest.mark.parametrize("torchscript", [False, True])
+def test_missing_parameters_raise_and_list_every_key(tmp_path, torchscript):
+    _save_checkpoint(tmp_path, tie_word_embeddings=torchscript)
+    _update_config(tmp_path / "config.json", torchscript=torchscript)
     prefix = "model.layers.1.mlp.down_proj."
     expected = [k for k, _ in _load(tmp_path).model.named_parameters() if k.startswith(prefix)]
     _drop_keys(tmp_path, prefix)  # the file holds packed names (U_packed, ...), the model unpacked ones
@@ -103,6 +109,27 @@ def test_quant_mod_is_read_from_littlebit_config(tmp_path):
         _load(tmp_path)
 
 
+def test_legacy_positional_config():
+    config = LittleBitConfig("STEBinary", 1.0, 1024, False, 1.0, 8, True, 30)
+    assert config.use_itq is True
+    assert config.itq_n_iter == 30
+    assert config.quant_mod == "LittleBitLinear"
+
+
+def test_quant_mod_default_in_littlebit_config_wins_over_stale_model_config(tmp_path):
+    _save_checkpoint(tmp_path)
+    _update_config(tmp_path / "config.json", quant_mod="StaleModule")
+    assert _load(tmp_path).littlebit_config.quant_mod == "LittleBitLinear"
+
+    path = tmp_path / "littlebit_config.json"
+    quant_config = json.loads(path.read_text())
+    del quant_config["quant_mod"]
+    path.write_text(json.dumps(quant_config))
+    with pytest.raises(ValueError, match="StaleModule"):
+        _load(tmp_path)
+    assert _load(tmp_path, quant_mod="LittleBitLinear").littlebit_config.quant_mod == "LittleBitLinear"
+
+
 def test_unknown_keyword_argument_raises(tmp_path):
     _save_checkpoint(tmp_path)
 
@@ -110,13 +137,62 @@ def test_unknown_keyword_argument_raises(tmp_path):
         _load(tmp_path, eff_bits=2.0)
 
 
-def test_tied_checkpoint_missing_the_embedding_raises(tmp_path):
+@pytest.mark.parametrize("torchscript", [False, True])
+def test_tied_checkpoint_missing_the_embedding_raises(tmp_path, torchscript):
     # tie_weights() points lm_head at the embedding; if only lm_head.weight was saved, the embedding is zero.
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=torchscript)
     file = os.path.join(tmp_path, "model.safetensors")
     state_dict = load_file(file)
     state_dict["lm_head.weight"] = state_dict.pop("model.embed_tokens.weight")
     save_file(state_dict, file, metadata={"format": "pt"})
 
     with pytest.raises(RuntimeError, match="model.embed_tokens.weight"):
+        _load(tmp_path)
+
+
+@pytest.mark.parametrize("model_cls", [LlamaForCausalLM, Qwen3ForCausalLM])
+def test_torchscript_loads_embedding_only_checkpoint(tmp_path, model_cls):
+    _save_checkpoint(tmp_path, tie_word_embeddings=True, model_cls=model_cls)
+    state = load_file(tmp_path / "model.safetensors")
+    assert "lm_head.weight" not in state
+    tokens = torch.tensor([[2, 3, 5, 8]])
+    reference = _load(tmp_path)
+    assert reference.model.get_output_embeddings().weight is reference.model.get_input_embeddings().weight
+
+    _update_config(tmp_path / "config.json", torchscript=True, use_cache=False)
+    loaded = _load(tmp_path)
+    source = loaded.model.get_input_embeddings().weight
+    clone = loaded.model.get_output_embeddings().weight
+    assert source.data_ptr() != clone.data_ptr()
+    assert torch.equal(clone, state["model.embed_tokens.weight"])
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(tokens)[0], reference(tokens)[0])
+
+
+@pytest.mark.parametrize("fake_head", [None, 0., 1.])
+def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch, fake_head):
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    path = tmp_path / "model.safetensors"
+    state = load_file(path)
+    state["model.embed_tokens.weight"].zero_()
+    save_file(state, path, metadata={"format": "pt"})
+
+    if fake_head is None:
+        assert _load(tmp_path).model.get_output_embeddings().weight.count_nonzero() == 0
+    else:
+        def unrelated_head(self, output, source):
+            output.weight = torch.nn.Parameter(torch.full_like(source.weight, fake_head))
+
+        monkeypatch.setattr(LlamaForCausalLM, "_tie_or_clone_weights", unrelated_head)
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            _load(tmp_path)
+
+
+def test_untied_torchscript_checkpoint_requires_the_head(tmp_path):
+    _save_checkpoint(tmp_path, tie_word_embeddings=False)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    assert _drop_keys(tmp_path, "lm_head.weight") == ["lm_head.weight"]
+    with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
