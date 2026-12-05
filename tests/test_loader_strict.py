@@ -7,11 +7,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import LlamaForCausalLM, Qwen3ForCausalLM
+from transformers import AutoModelForCausalLM, LlamaForCausalLM, Qwen3ForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -141,6 +142,21 @@ def test_model_config_only_preserves_legacy_fields(tmp_path):
     assert config.num_expert == 6
 
 
+@pytest.mark.parametrize("overrides", [{}, {"eff_bit": 1.0}])
+def test_returned_model_config_reflects_effective_quantization(tmp_path, overrides):
+    _save_checkpoint(tmp_path)
+    _update_config(tmp_path / "config.json", eff_bit=3.0, quant_mod="StaleModule", is_po2=True, num_expert=6)
+    if overrides:
+        _update_config(tmp_path / "littlebit_config.json", eff_bit=2.0)
+
+    model = _load(tmp_path, **overrides)
+
+    assert model.config.eff_bit == model.littlebit_config.eff_bit == 1.0
+    assert model.config.quant_mod == model.littlebit_config.quant_mod == "LittleBitLinear"
+    assert model.config.is_po2 is True
+    assert model.config.num_expert == 6
+
+
 def test_unknown_keyword_argument_raises(tmp_path):
     _save_checkpoint(tmp_path)
 
@@ -179,6 +195,28 @@ def test_torchscript_loads_embedding_only_checkpoint(tmp_path, model_cls):
     assert torch.equal(clone, state["model.embed_tokens.weight"])
     with torch.no_grad():
         torch.testing.assert_close(loaded(tokens)[0], reference(tokens)[0])
+
+
+def test_registered_delegating_model_loads_torchscript_clone(tmp_path):
+    class DelegatingLlama(LlamaForCausalLM):
+        def tie_weights(self):
+            return super().tie_weights()
+
+        def _tie_weights(self):
+            self.lm_head.out_features = self.config.vocab_size
+
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    state = load_file(tmp_path / "model.safetensors")
+    assert "lm_head.weight" not in state
+    with patch.dict(AutoModelForCausalLM._model_mapping._extra_content):
+        AutoModelForCausalLM.register(DelegatingLlama.config_class, DelegatingLlama, exist_ok=True)
+        model = _load(tmp_path).model
+
+    assert isinstance(model, DelegatingLlama)
+    head = model.get_output_embeddings().weight
+    assert head.data_ptr() != model.get_input_embeddings().weight.data_ptr()
+    assert torch.equal(head, state["model.embed_tokens.weight"])
 
 
 @pytest.mark.parametrize("fake_head", [None, 0., 1.])

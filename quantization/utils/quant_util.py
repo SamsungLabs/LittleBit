@@ -11,14 +11,12 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
+from torch.overrides import TorchFunctionMode
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from quantization.modules import LittleBitLinear
 
 __all__ = ['patch_inst', 'load_quantized_model', 'apply_littlebit_patch', 'get_quant_func_and_mod']
-
-_HF_TIE_WEIGHTS = PreTrainedModel.tie_weights
-_HF_TIE_OR_CLONE = getattr(PreTrainedModel, "_tie_or_clone_weights", None)
 
 
 def _match_pattern(patterns: list, model: nn.Module, name: str, mod: nn.Module) -> bool:
@@ -267,26 +265,44 @@ def _loaded_parameters(model: nn.Module, missing) -> set:
     return {p for n, p in model.named_parameters(remove_duplicate=False) if n not in missing_set}
 
 
+class _EmbeddingClones(TorchFunctionMode):
+    """Keep direct clones alive so the final head can be checked after all tie hooks."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.clones = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if func in (torch.clone, torch.Tensor.clone):
+            source = args[0] if args else kwargs.get("input")
+            if source is self.source:
+                self.clones.append(result)
+        return result
+
+
 def _tie_weights(model, missing, loaded):
-    """Credit the TorchScript head only when the standard embedding tie produced it."""
-    # Module-specific hooks run after the standard clone and can replace it again.
     if not (missing and getattr(model.config, "torchscript", False)
-            and getattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", True)
-            and getattr(model.tie_weights, "__func__", None) is _HF_TIE_WEIGHTS
-            and _HF_TIE_OR_CLONE is not None
-            and getattr(model._tie_or_clone_weights, "__func__", None) is _HF_TIE_OR_CLONE
-            and not any(hasattr(m, "_tie_weights") for m in model.modules())):
+            and getattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", True)):
         model.tie_weights()
         return
 
     output = model.get_output_embeddings()
     previous = getattr(output, "weight", None)
     source = model.get_input_embeddings().weight if previous is not None else None
-    model.tie_weights()
-    if (source in loaded and previous is not None and previous not in loaded
-            and output.weight is not previous
-            and torch.equal(output.weight.contiguous().view(torch.uint8), source.contiguous().view(torch.uint8))):
-        loaded.add(output.weight)
+    if source not in loaded or previous in loaded:
+        model.tie_weights()
+        return
+
+    with _EmbeddingClones(source) as tracked:
+        model.tie_weights()
+    head = model.get_output_embeddings().weight
+    if (any(head.is_set_to(clone) for clone in tracked.clones)
+            and head.dtype == source.dtype
+            and torch.equal(head.contiguous().view(torch.uint8), source.contiguous().view(torch.uint8))):
+        loaded.add(head)
 
 
 def _check_missing_keys(model: nn.Module, missing, loaded: set, strict: bool):
@@ -342,6 +358,7 @@ def load_quantized_model(model_path: str,
     # Automatically add quantization parameters to config
     quant_params = {
         "quant_func": getattr(quant_args, "quant_func", "STEBinary"),
+        "quant_mod": getattr(quant_args, "quant_mod", "LittleBitLinear"),
         "eff_bit": getattr(quant_args, "eff_bit", 1.0),
         "split_dim": getattr(quant_args, "split_dim", 1024),
         "residual": getattr(quant_args, "residual", False),
@@ -353,7 +370,7 @@ def load_quantized_model(model_path: str,
         "itq_n_iter": getattr(quant_args, "itq_n_iter", 50),
     }
     for key, value in quant_params.items():
-        if not hasattr(config, key):
+        if hasattr(quant_args, key) or not hasattr(config, key):
             setattr(config, key, value)
 
     # 1. Create Skeleton Model on Meta Device
