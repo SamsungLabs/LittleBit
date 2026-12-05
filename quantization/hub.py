@@ -8,13 +8,10 @@ Usage:
     from quantization.hub import LittleBitModel
     model = LittleBitModel.from_pretrained("username/littlebit-llama-7b-0.1bpw")
     model.push_to_hub("username/my-littlebit-model")
-
-    # Via AutoModelForCausalLM (requires proper config.json with auto_map)
-    from transformers import AutoModelForCausalLM
-    model = AutoModelForCausalLM.from_pretrained("username/littlebit-llama-7b-0.1bpw")
 """
 
 import os
+import re
 import json
 import gc
 import torch
@@ -22,10 +19,11 @@ import tempfile
 import shutil
 import argparse
 import torch.nn as nn
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from huggingface_hub import PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub import CommitOperationDelete, HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub.utils import filter_repo_objects
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from .utils.quant_util import load_quantized_model, apply_littlebit_patch
@@ -34,6 +32,76 @@ from .modules import LittleBitLinear
 
 # Keyword arguments from_pretrained forwards to snapshot_download.
 _HUB_DOWNLOAD_KWARGS = {"cache_dir", "token"}
+
+TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt",
+                   "tokenizer.model", "added_tokens.json", "chat_template.jinja"]
+
+_WEIGHT_FILE = re.compile(r"model(?:-[0-9]{5}-of-[0-9]{5})?\.safetensors|model\.safetensors\.index\.json")
+
+
+def _obsolete_files(previous, generated, selected):
+    missing = previous - generated
+    weights = {name for name in generated if _WEIGHT_FILE.fullmatch(name)}
+    obsolete = set()
+    selected_weights = weights & selected
+    if selected_weights:
+        if selected_weights != weights:
+            raise ValueError(
+                f"Upload filters selected a partial checkpoint ({len(selected_weights)} of {len(weights)} weight files). "
+                "Adjust allow_patterns or ignore_patterns to include the index and every shard, "
+                "or exclude both *.safetensors and *.safetensors.index.json for a metadata-only upload."
+            )
+        obsolete.update(name for name in missing if _WEIGHT_FILE.fullmatch(name))
+    if "tokenizer_config.json" in selected and "chat_template.jinja" in missing:
+        obsolete.add("chat_template.jinja")
+    return obsolete
+
+
+def _install_checkpoint(stage, destination, files):
+    for name in sorted(files, key=lambda name: name == "model.safetensors.index.json"):
+        target = destination / name
+        if target.parent.resolve() != target.parent:
+            raise ValueError(f"Cannot save through a linked directory: {target.parent}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (stage / name).replace(target)
+    previous = {path.name for path in destination.iterdir() if path.is_file()}
+    for name in _obsolete_files(previous, files, files):
+        (destination / name).unlink()
+
+
+class _CheckpointUploader(HfApi):
+    """Add deletions to upload_folder's commit after the SDK applies its upload filters."""
+
+    def __init__(self, token, generated, path_in_repo, delete_patterns):
+        super().__init__(token=token)
+        self.generated = generated
+        self.folder = PurePosixPath((path_in_repo or "").strip("/"))
+        self.delete_patterns = delete_patterns
+
+    def create_commit(self, repo_id, operations, *, revision=None, parent_commit=None, **kwargs):
+        # Hub 0.x lists main for upload_folder deletions with create_pr=True, even for a
+        # different target branch. Compute both sets of deletions against the actual parent.
+        info = self.model_info(repo_id, revision=parent_commit or revision, expand=["sha", "siblings"])
+        if info.siblings is None:
+            names = self.list_repo_files(repo_id, revision=info.sha)
+        else:
+            names = (entry.rfilename for entry in info.siblings)
+        remote = {}
+        for name in names:
+            path = PurePosixPath(name)
+            if self.folder in path.parents:
+                remote[path.relative_to(self.folder).as_posix()] = name
+
+        operations = list(operations)
+        selected = {PurePosixPath(op.path_in_repo).relative_to(self.folder).as_posix() for op in operations}
+        deletions = _obsolete_files(remote.keys(), self.generated, selected)
+        if self.delete_patterns:
+            deletions.update(filter_repo_objects(remote, allow_patterns=self.delete_patterns))
+        for name in sorted(deletions - selected):
+            if remote[name] != ".gitattributes":
+                operations.append(CommitOperationDelete(remote[name], is_folder=False))
+        return super().create_commit(repo_id=repo_id, operations=operations, revision=revision,
+                                     parent_commit=parent_commit or info.sha, **kwargs)
 
 
 @dataclass
@@ -63,8 +131,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     LittleBit model wrapper with native HuggingFace Hub support.
     
     This class wraps a quantized model and provides native `from_pretrained()` and 
-    `push_to_hub()` methods. It also supports `AutoModelForCausalLM.from_pretrained()`
-    when the model has proper `auto_map` configuration in `config.json`.
+    `push_to_hub()` methods. Saved models are loaded with `LittleBitModel.from_pretrained()`; the
+    quantized layers are not registered with `transformers.AutoModelForCausalLM`.
 
     Usage:
         >>> from quantization.hub import LittleBitModel
@@ -75,12 +143,6 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         ...     torch_dtype=torch.bfloat16
         ... )
         >>> 
-        >>> # Or via AutoModel (requires auto_map in config.json)
-        >>> from transformers import AutoModelForCausalLM
-        >>> model = AutoModelForCausalLM.from_pretrained(
-        ...     "username/littlebit-llama-7b-0.1bpw"
-        ... )
-        >>> 
         >>> # Push to Hub
         >>> model.push_to_hub("username/my-littlebit-model")
     """
@@ -89,6 +151,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         model: torch.nn.Module,
         config: LittleBitConfig,
         base_model_id: Optional[str] = None,
+        source_dir: Optional[str] = None,
     ):
         """
         Initialize the LittleBit wrapper.
@@ -97,11 +160,13 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             model: The underlying quantized PyTorch model
             config: LittleBit quantization configuration
             base_model_id: Original model ID (e.g., "meta-llama/Llama-2-7b")
+            source_dir: Directory the model was loaded from; tokenizer files are copied from it on save
         """
         super().__init__()
         self.model = model
         self._littlebit_config = config
         self._base_model_id = base_model_id
+        self._source_dir = Path(source_dir).expanduser().resolve() if source_dir else None
 
     @property
     def config(self):
@@ -119,13 +184,19 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         
         Saves:
             - littlebit_config.json: Quantization parameters
-            - config.json: Model config with auto_map for AutoModel support
-            - model.safetensors or model_state.pt: Model weights
-            - tokenizer files (if present)
+            - config.json, generation_config.json, model.safetensors: written by transformers'
+              save_pretrained(), which also handles tied embeddings and sharding
+            - tokenizer files from the directory the model was loaded from (if present)
         """
-        save_directory = Path(save_directory)
+        save_directory = Path(save_directory).resolve()
         save_directory.mkdir(parents=True, exist_ok=True)
+        # Transformers cleans shard-like filenames when saving into a populated directory.
+        with tempfile.TemporaryDirectory(dir=save_directory) as tmp:
+            stage = Path(tmp)
+            files = self._write_checkpoint(stage)
+            _install_checkpoint(stage, save_directory, files)
 
+    def _write_checkpoint(self, save_directory):
         # Save LittleBit quantization config
         quant_config_path = save_directory / "littlebit_config.json"
         with open(quant_config_path, "w") as f:
@@ -137,51 +208,23 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             with open(base_config_path, "w") as f:
                 json.dump({"model_id": self._base_model_id}, f, indent=2)
 
-        # Update and save model config with auto_map
-        model_config = dict(self.model.config)
-        model_config["auto_map"] = {"AutoModelForCausalLM": "quantization.hub.LittleBitModel"}
+        # Keep the quantization params in config.json too (from_pretrained falls back to them), the same
+        # way main.py saves. No auto_map: the quantized model cannot be built by AutoModelForCausalLM.
+        for key, value in self._littlebit_config.to_dict().items():
+            setattr(self.model.config, key, value)
+        self.model.save_pretrained(save_directory, safe_serialization=True)
 
-        # Add quantization params to config for auto-detection
-        model_config["quant_func"] = self._littlebit_config.quant_func
-        model_config["eff_bit"] = self._littlebit_config.eff_bit
-        model_config["split_dim"] = self._littlebit_config.split_dim
-        model_config["residual"] = self._littlebit_config.residual
-        model_config["use_itq"] = self._littlebit_config.use_itq
-        model_config["itq_n_iter"] = self._littlebit_config.itq_n_iter
-
-        config_path = save_directory / "config.json"
-        with open(config_path, "w") as f:
-            json.dump(model_config, f, indent=2)
-
-        # Save weights as safetensors (preferred format)
-        try:
-            from safetensors.torch import save_file
-            state_dict = self.model.state_dict()
-            save_file(state_dict, str(save_directory / "model.safetensors"))
-        except ImportError:
-            # Fallback to torch.save
-            state_dict = self.model.state_dict()
-            torch.save(state_dict, save_directory / "model_state.pt")
-
-        # Create/Update sharded index if needed
-        index_file = save_directory / "model.safetensors.index.json"
-        if not index_file.exists():
-            # Create a minimal index file for single-shard model
-            weight_map = {key: "model.safetensors" for key in self.model.state_dict().keys()}
-            with open(index_file, "w") as f:
-                json.dump(
-                    {
-                        "metadata": {
-                            "total_size": sum(p.numel() * p.element_size() for p in self.model.parameters())
-                        },
-                        "weight_map": weight_map
-                    }, f, indent=2)
-
-        # Copy tokenizer files if they exist
-        tokenizer_files = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json"]
-        for tf in tokenizer_files:
-            if os.path.exists(tf):
-                shutil.copy(tf, save_directory / tf)
+        # Copy tokenizer files from the directory the model came from
+        if self._source_dir:
+            sources = [self._source_dir / name for name in TOKENIZER_FILES]
+            for directory in ("chat_templates", "additional_chat_templates"):
+                sources.extend((self._source_dir / directory).glob("*.jinja"))
+            for src in sources:
+                if src.is_file():
+                    target = save_directory / src.relative_to(self._source_dir)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, target)
+        return {p.relative_to(save_directory).as_posix() for p in save_directory.rglob("*") if p.is_file()}
 
     @classmethod
     def from_pretrained(
@@ -212,8 +255,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
                             f"or Hub arguments {sorted(_HUB_DOWNLOAD_KWARGS)}.")
 
         # Download from Hub if this looks like a Hub model ID
-        local_path = pretrained_model_name_or_path
-        if not os.path.isdir(pretrained_model_name_or_path):
+        local_path = os.path.expanduser(pretrained_model_name_or_path)
+        if not os.path.isdir(local_path):
             try:
                 # Use snapshot_download to pull the entire repository securely into cache
                 local_dir = snapshot_download(
@@ -280,7 +323,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
                 base_info = json.load(f)
             base_model_id = base_info.get("model_id")
 
-        return cls(model, config, base_model_id=base_model_id)
+        return cls(model, config, base_model_id=base_model_id, source_dir=local_path)
 
     def _generate_readme(self, repo_id: str) -> str:
         """Generate README.md content with model metadata."""
@@ -311,14 +354,9 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
 
             # Usage
             "## Usage\n\n"
-            "Load the model using `transformers.AutoModelForCausalLM`:\n\n"
+            "Load the model with `LittleBitModel` from the LittleBit repository:\n\n"
             f"```python\n"
-            f"from transformers import AutoModelForCausalLM\n\n"
-            f"model = AutoModelForCausalLM.from_pretrained(\"{repo_id}\")\n"
-            f"```\n\n"
-            "Or with explicit `LittleBitModel`:\n\n"
-            f"```python\n"
-            f"from quantization import LittleBitModel\n\n"
+            f"from quantization.hub import LittleBitModel\n\n"
             f"model = LittleBitModel.from_pretrained(\"{repo_id}\")\n"
             f"```\n",
 
@@ -362,61 +400,66 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     ) -> str:
         """
         Push the model to HuggingFace Hub.
-        
-        Automatically saves quantization config and model weights, then pushes
-        to the Hub with appropriate metadata.
+
+        Uploads the generated files in one commit. Uploading a complete set of weights also
+        removes obsolete LittleBit weight files at the destination. Upload filters must select
+        all generated weight files or none. Explicit delete_patterns still apply to metadata-only uploads.
 
         Args:
             repo_id: Repository ID (e.g., "username/my-littlebit-model")
-            use_temp_dir: Use temporary directory for preparation
+            use_temp_dir: Kept for compatibility. A temporary directory is used unless local_dir is given.
             commit_message: Git commit message for the push
             private: Create repository as private
             token: HuggingFace API token (uses cached token if None)
-            local_dir: Optional alternative directory for local save before push
+            local_dir: Optional directory to keep a copy of the files prepared for upload
+            **kwargs: HfApi.upload_folder options, including revision (or branch), create_pr,
+                path_in_repo, allow_patterns, ignore_patterns and delete_patterns. run_as_future=True
+                returns a Future and retains the serialized checkpoint until the upload finishes.
 
         Returns:
-            URL of the pushed repository
+            The SDK's CommitInfo, or a Future resolving to it with run_as_future=True.
 
         Example:
             >>> model.push_to_hub("my-littlebit-7b-0.1bpw", private=True)
         """
-        # Create repo (may error if already exists, that's fine)
+        branch = kwargs.pop("branch", None)
+        revision = kwargs.pop("revision", None)
+        if branch is not None and revision is not None and branch != revision:
+            raise ValueError("branch and revision must identify the same revision")
+        run_as_future = kwargs.pop("run_as_future", False)
+        # ModelHubMixin.save_pretrained(push_to_hub=True) supplies both options.
+        kwargs.pop("model_card_kwargs", None)
+        kwargs.pop("config", None)
+        repo_id = create_repo(repo_id, exist_ok=True, private=private, token=token).repo_id
+        destination = Path(local_dir).resolve() if local_dir else None
+        if destination is not None:
+            destination.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory()
         try:
-            create_repo(repo_id, exist_ok=True, private=private, token=token)
-        except Exception:
-            pass  # Repo may already exist
+            stage = Path(tmp.name)
+            files = self._write_checkpoint(stage)
+            (stage / "README.md").write_text(self._generate_readme(repo_id), encoding="utf-8")
+            files.add("README.md")
+            if destination is not None:
+                # Keep an independent upload snapshot if the caller reuses or edits local_dir.
+                with tempfile.TemporaryDirectory(dir=destination) as local_stage:
+                    shutil.copytree(stage, local_stage, dirs_exist_ok=True)
+                    _install_checkpoint(Path(local_stage), destination, files)
+            api = _CheckpointUploader(token, files, kwargs.get("path_in_repo"), kwargs.pop("delete_patterns", None))
 
-        # Prepare save directory
-        if local_dir:
-            save_dir = Path(local_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            save_dir = Path(tempfile.mkdtemp())
+            def upload():
+                with tmp:
+                    return api.upload_folder(repo_id=repo_id, folder_path=stage, repo_type="model",
+                                             revision=revision or branch, commit_message=commit_message, **kwargs)
 
-        try:
-            # Save all files
-            self._save_pretrained(save_dir)
-
-            # Add README with model metadata
-            readme_content = self._generate_readme(repo_id)
-
-            with open(save_dir / "README.md", "w") as f:
-                f.write(readme_content)
-
-            # Upload to Hub
-            api_url = super().push_to_hub(
-                repo_id=repo_id,
-                commit_message=commit_message,
-                token=token,
-                use_temp_dir=use_temp_dir,
-                **kwargs,
-            )
-            return api_url
-
-        finally:
-            # Cleanup temp directory if we created it
-            if not local_dir and save_dir.exists():
-                shutil.rmtree(save_dir, ignore_errors=True)
+            if run_as_future:
+                future = api.run_as_future(upload)
+                future.add_done_callback(lambda done: tmp.cleanup() if done.cancelled() else None)
+                return future
+            return upload()
+        except BaseException:
+            tmp.cleanup()
+            raise
 
     def to(self, *args, **kwargs):
         """Delegate to() call to underlying model."""
@@ -475,7 +518,3 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     def generate(self, *args, **kwargs):
         """Delegate generate() to underlying model."""
         return self.model.generate(*args, **kwargs)
-
-    def forward(self, *args, **kwargs):
-        """Delegate forward pass to underlying model."""
-        return self.model.forward(*args, **kwargs)
