@@ -108,3 +108,15 @@ def test_unknown_keyword_argument_raises(tmp_path):
 
     with pytest.raises(TypeError, match="eff_bits"):
         _load(tmp_path, eff_bits=2.0)
+
+
+def test_tied_checkpoint_missing_the_embedding_raises(tmp_path):
+    # tie_weights() points lm_head at the embedding; if only lm_head.weight was saved, the embedding is zero.
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    file = os.path.join(tmp_path, "model.safetensors")
+    state_dict = load_file(file)
+    state_dict["lm_head.weight"] = state_dict.pop("model.embed_tokens.weight")
+    save_file(state_dict, file, metadata={"format": "pt"})
+
+    with pytest.raises(RuntimeError, match="model.embed_tokens.weight"):
+        _load(tmp_path)

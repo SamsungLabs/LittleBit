@@ -258,20 +258,25 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     return final_state_dict, True
 
 
-def _check_missing_keys(model: nn.Module, missing, strict: bool):
+def _loaded_param_ids(model: nn.Module, missing) -> set:
+    """Ids of the parameters the checkpoint provided. Call right after load_state_dict, before tie_weights()."""
+    missing_set = set(missing)
+    return {id(p) for n, p in model.named_parameters(remove_duplicate=False) if n not in missing_set}
+
+
+def _check_missing_keys(model: nn.Module, missing, loaded_ids: set, strict: bool):
     """Fail on parameters the checkpoint did not provide.
 
     A missing parameter keeps the zeros it was initialized with, so loading would otherwise succeed
-    with a silently broken layer. Keys that tie_weights() filled (lm_head.weight with tied embeddings)
-    share their tensor with a loaded parameter and are not reported. Missing buffers only warn, since
-    older checkpoints may predate a buffer.
+    with a silently broken layer. A missing key that tie_weights() pointed at a tensor read from the
+    checkpoint (lm_head.weight with tied embeddings) is fine. The ids are taken before tying: tying can
+    also replace a loaded head with a missing, zero embedding, and that must still be reported.
+    Missing buffers only warn, since older checkpoints may predate a buffer.
     """
     if not missing:
         return
     params = dict(model.named_parameters(remove_duplicate=False))
-    missing_set = set(missing)
-    loaded = {id(p) for n, p in params.items() if n not in missing_set}
-    missing_params = [k for k in missing if k in params and id(params[k]) not in loaded]
+    missing_params = [k for k in missing if k in params and id(params[k]) not in loaded_ids]
     missing_buffers = [k for k in missing if k not in params]
     if missing_buffers:
         print(f"WARNING: Missing buffers ({len(missing_buffers)}): {missing_buffers}")
@@ -356,6 +361,7 @@ def load_quantized_model(model_path: str,
 
     # Load into model
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
+    loaded_ids = _loaded_param_ids(model, missing)
     if unexpected:
         print(f"WARNING: Unexpected keys ({len(unexpected)}): {unexpected}")
 
@@ -376,7 +382,7 @@ def load_quantized_model(model_path: str,
             model.lm_head.weight = nn.Parameter(torch.empty(w.shape, device="cpu", dtype=torch_dtype))
             model.lm_head.weight.data.zero_()
 
-    _check_missing_keys(model, missing, strict)
+    _check_missing_keys(model, missing, loaded_ids, strict)
 
     del state_dict
     gc.collect()
