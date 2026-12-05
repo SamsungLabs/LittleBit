@@ -74,7 +74,7 @@ def test_get_c4_accepts_exact_windows_without_drawing_an_offset(monkeypatch):
         return next(document_draws)
 
     monkeypatch.setattr(random, "randint", draw_document)
-    valenc = datautils.get_eval_loaders("c4", _LengthTokenizer(), seqlen=seqlen)
+    valenc = datautils.get_c4(_LengthTokenizer(), seqlen=seqlen)
 
     assert torch.equal(valenc.input_ids, torch.arange(seqlen).repeat(1, 256))
 

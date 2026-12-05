@@ -363,11 +363,11 @@ def get_c4(tokenizer, seqlen=2048):
         while True:
             i = random.randint(0, len(valdata) - 1)
             tmp = tokenizer(valdata[i]['text'], return_tensors='pt')
-            # Strictly longer: randint below needs shape[1] - seqlen - 1 >= 0. Keeping that bound
-            # (instead of widening it) leaves the sampled windows identical for every seed that worked before.
-            if tmp.input_ids.shape[1] > seqlen:
+            extra_tokens = tmp.input_ids.shape[1] - seqlen
+            if extra_tokens >= 0:
                 break
-        i = random.randint(0, tmp.input_ids.shape[1] - seqlen - 1)
+        # Keep the historical offset range and RNG draw for every longer document.
+        i = random.randint(0, extra_tokens - 1) if extra_tokens else 0
         j = i + seqlen
         valenc.append(tmp.input_ids[:, i:j])
     valenc = torch.hstack(valenc)

@@ -50,9 +50,33 @@ def test_c4_new_ppl_and_harness_share_seqlen(monkeypatch, args, expected):
 
     docs = Dataset.from_dict({"text": ["document"]})
     monkeypatch.setattr(datautils, "load_dataset", lambda *a, **kw: docs)
-    tokenizer = Mock(return_value=SimpleNamespace(input_ids=torch.zeros(1, 8192, dtype=torch.long)))
+    corpus = torch.zeros(1, 8192, dtype=torch.long)
+    tokenizer = Mock(return_value=SimpleNamespace(input_ids=corpus))
 
     length = _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "c4-new", "--batch_size", "64", *args)
 
     assert length == expected
-    assert batches == [(64, expected)] * 4
+    assert batches == [(64, expected)] * (corpus.numel() // (64 * expected))
+
+
+@pytest.mark.parametrize("chunk", [512, 1024])
+def test_c4_ppl_rechunks_the_original_sampled_tokens(monkeypatch, chunk):
+    docs = [{"text": str(length)} for length in (512, 2100, 3000)]
+    monkeypatch.setattr(datautils, "load_dataset", lambda *a, **kw: docs)
+
+    def tokenizer(text, return_tensors):
+        return SimpleNamespace(input_ids=(torch.arange(int(text)) % 3).unsqueeze(0))
+
+    reference = datautils.get_eval_loaders("c4", tokenizer).input_ids
+    batches = []
+
+    class RecordingModel(torch.nn.Embedding):
+        def forward(self, input_ids, use_cache=False):
+            batches.append(input_ids)
+            return {"logits": super().forward(input_ids)}
+
+    _run_cli(monkeypatch, RecordingModel(3, 3), tokenizer,
+             "--ppl_task", "c4", "--seqlen", str(chunk), "--batch_size", "64")
+
+    assert reference.shape == (1, 256 * 2048)
+    assert torch.equal(torch.cat(batches), reference.reshape(-1, chunk))

@@ -21,6 +21,18 @@ def str2bool(value):
         raise argparse.ArgumentTypeError(f'Boolean value expected: {value}')
 
 
+def _default_eval_seqlen(model, tokenizer):
+    model = getattr(model, "module", model)
+    config = getattr(model, "config", None)
+    fields = ("n_ctx", "max_position_embeddings", "n_positions")
+    limits = (getattr(config, field, None) for field in fields)
+    context = min((n for n in limits if isinstance(n, int) and n > 0),
+                  default=getattr(tokenizer, "model_max_length", None))
+    if isinstance(context, int) and context > 0:
+        return min(2048, context)
+    return 2048
+
+
 @torch.no_grad()
 def evaluate_model(
     model,
@@ -34,6 +46,8 @@ def evaluate_model(
     seqlen=None,
 ):
     results = {}
+    if seqlen is None:
+        seqlen = _default_eval_seqlen(model, tokenizer)
 
     # --- PPL Evaluation ---
     if eval_ppl:
@@ -49,13 +63,6 @@ def evaluate_model(
             except Exception as e:
                 print(f"Failed to load PPL dataset {dataset}: {e}")
                 continue
-
-            actual_model = model.module if hasattr(model, "module") else model
-            # Handle config naming variations (n_ctx, max_position_embeddings, etc.)
-            # If seqlen is None, try to get it from config, otherwise use provided value
-            if seqlen is None:
-                seqlen = getattr(actual_model.config, "n_ctx",
-                                 getattr(actual_model.config, "max_position_embeddings", 2048))
 
             print(f"PPL {dataset}: seqlen={seqlen}")
             nsamples = testenc.numel() // seqlen
@@ -226,8 +233,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_fewshot", type=int, default=0)
     parser.add_argument("--limit", type=int, default=-1)
-    parser.add_argument("--seqlen", type=int, default=2048,
-                        help="Sequence length for PPL evaluation and lm-eval max_length (default: 2048, as in the paper)")
+    parser.add_argument("--seqlen", type=int,
+                        help="Sequence length for PPL and lm-eval (defaults to the model context length, capped at 2048)")
 
     args = parser.parse_args()
     main(args)
