@@ -11,11 +11,14 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from quantization.modules import LittleBitLinear
 
 __all__ = ['patch_inst', 'load_quantized_model', 'apply_littlebit_patch', 'get_quant_func_and_mod']
+
+_HF_TIE_WEIGHTS = PreTrainedModel.tie_weights
+_HF_TIE_OR_CLONE = getattr(PreTrainedModel, "_tie_or_clone_weights", None)
 
 
 def _match_pattern(patterns: list, model: nn.Module, name: str, mod: nn.Module) -> bool:
@@ -258,25 +261,47 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     return final_state_dict, True
 
 
-def _loaded_param_ids(model: nn.Module, missing) -> set:
-    """Ids of the parameters the checkpoint provided. Call right after load_state_dict, before tie_weights()."""
+def _loaded_parameters(model: nn.Module, missing) -> set:
+    """Keep the actual checkpoint-backed parameters alive across tie_weights()."""
     missing_set = set(missing)
-    return {id(p) for n, p in model.named_parameters(remove_duplicate=False) if n not in missing_set}
+    return {p for n, p in model.named_parameters(remove_duplicate=False) if n not in missing_set}
 
 
-def _check_missing_keys(model: nn.Module, missing, loaded_ids: set, strict: bool):
+def _tie_weights(model, missing, loaded):
+    """Credit the TorchScript head only when the standard embedding tie produced it."""
+    # Module-specific hooks run after the standard clone and can replace it again.
+    if not (missing and getattr(model.config, "torchscript", False)
+            and getattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", True)
+            and getattr(model.tie_weights, "__func__", None) is _HF_TIE_WEIGHTS
+            and _HF_TIE_OR_CLONE is not None
+            and getattr(model._tie_or_clone_weights, "__func__", None) is _HF_TIE_OR_CLONE
+            and not any(hasattr(m, "_tie_weights") for m in model.modules())):
+        model.tie_weights()
+        return
+
+    output = model.get_output_embeddings()
+    previous = getattr(output, "weight", None)
+    source = model.get_input_embeddings().weight if previous is not None else None
+    model.tie_weights()
+    if (source in loaded and previous is not None and previous not in loaded
+            and output.weight is not previous
+            and torch.equal(output.weight.contiguous().view(torch.uint8), source.contiguous().view(torch.uint8))):
+        loaded.add(output.weight)
+
+
+def _check_missing_keys(model: nn.Module, missing, loaded: set, strict: bool):
     """Fail on parameters the checkpoint did not provide.
 
     A missing parameter keeps the zeros it was initialized with, so loading would otherwise succeed
     with a silently broken layer. A missing key that tie_weights() pointed at a tensor read from the
-    checkpoint (lm_head.weight with tied embeddings) is fine. The ids are taken before tying: tying can
+    checkpoint or a verified clone of it (lm_head.weight with tied embeddings) is fine. Tying can
     also replace a loaded head with a missing, zero embedding, and that must still be reported.
     Missing buffers only warn, since older checkpoints may predate a buffer.
     """
     if not missing:
         return
     params = dict(model.named_parameters(remove_duplicate=False))
-    missing_params = [k for k in missing if k in params and id(params[k]) not in loaded_ids]
+    missing_params = [k for k in missing if k in params and params[k] not in loaded]
     missing_buffers = [k for k in missing if k not in params]
     if missing_buffers:
         print(f"WARNING: Missing buffers ({len(missing_buffers)}): {missing_buffers}")
@@ -361,13 +386,13 @@ def load_quantized_model(model_path: str,
 
     # Load into model
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-    loaded_ids = _loaded_param_ids(model, missing)
+    loaded = _loaded_parameters(model, missing)
     if unexpected:
         print(f"WARNING: Unexpected keys ({len(unexpected)}): {unexpected}")
 
     print("INFO: Tying model weights...")
     try:
-        model.tie_weights()
+        _tie_weights(model, missing, loaded)
     except Exception as e:
         print(f"WARN: tie_weights() failed: {e}")
 
@@ -382,9 +407,9 @@ def load_quantized_model(model_path: str,
             model.lm_head.weight = nn.Parameter(torch.empty(w.shape, device="cpu", dtype=torch_dtype))
             model.lm_head.weight.data.zero_()
 
-    _check_missing_keys(model, missing, loaded_ids, strict)
+    _check_missing_keys(model, missing, loaded, strict)
 
-    del state_dict
+    del state_dict, loaded
     gc.collect()
 
     # 4. Post-Process (Binarization Flag & casting)

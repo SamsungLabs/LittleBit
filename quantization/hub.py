@@ -45,9 +45,9 @@ class LittleBitConfig:
     residual: bool = False
     kv_factor: float = 1.0
     min_split_dim: int = 8
-    quant_mod: str = "LittleBitLinear"
     use_itq: bool = False
     itq_n_iter: int = 50
+    quant_mod: str = "LittleBitLinear"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -227,26 +227,22 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
 
         # 2. First, attempt to load littlebit_config.json (for newer models)
         quant_config_path = Path(local_path) / "littlebit_config.json"
+        config_dict = {}
         if quant_config_path.exists():
             with open(quant_config_path) as f:
                 config_dict = json.load(f)
-            config = LittleBitConfig.from_dict(config_dict)
-        else:
-            config = LittleBitConfig()
+        config = LittleBitConfig.from_dict(config_dict)
 
         # 3. Attempt to load from config.json (Fallback for older models)
         model_config_path = Path(local_path) / "config.json"
         if model_config_path.exists():
             with open(model_config_path) as f:
                 model_config = json.load(f)
-            for key in [
-                    "quant_func", "eff_bit", "split_dim", "residual", "quant_mod", "num_expert", "kv_factor", "use_itq",
-                    "itq_n_iter"
-            ]:
-                # Apply fallback if the key exists in model_config and hasn't been explicitly set in config
-                if key in model_config and (not hasattr(config, key)
-                                            or getattr(config, key) == getattr(LittleBitConfig(), key)):
+            for key in LittleBitConfig.__dataclass_fields__:
+                if key in model_config and key not in config_dict:
                     setattr(config, key, model_config[key])
+            if "num_expert" in model_config:
+                config.num_expert = model_config["num_expert"]
 
         # 4. Final overwrite with kwargs provided directly by the user (highest priority)
         for k, v in littlebit_kwargs.items():

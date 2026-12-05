@@ -22,13 +22,13 @@ QUANT_KEYS = ["quant_func", "eff_bit", "split_dim", "residual", "kv_factor", "mi
               "itq_n_iter"]
 
 
-def _save_checkpoint(save_dir, tie_word_embeddings=False, model_cls=LlamaForCausalLM):
+def _save_checkpoint(save_dir, tie_word_embeddings=False, model_cls=LlamaForCausalLM, min_split_dim=8):
     torch.manual_seed(0)
     config = model_cls.config_class(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
                                     num_attention_heads=4, num_key_value_heads=2, head_dim=16,
                                     max_position_embeddings=64, tie_word_embeddings=tie_word_embeddings)
     args = argparse.Namespace(quant_func="STEBinary", quant_mod="LittleBitLinear", residual=False, split_dim=1024,
-                              eff_bit=1.0, kv_factor=1.0, min_split_dim=8, use_itq=False, itq_n_iter=50,
+                              eff_bit=1.0, kv_factor=1.0, min_split_dim=min_split_dim, use_itq=False, itq_n_iter=50,
                               model_id="tiny")
     model = apply_littlebit_patch(model_cls(config).float(), args, do_train=True)
     quant = {k: getattr(args, k) for k in QUANT_KEYS}
@@ -71,15 +71,16 @@ def test_complete_checkpoint_loads(tmp_path, tie_word_embeddings):
 @pytest.mark.parametrize("torchscript", [False, True])
 def test_missing_parameters_raise_and_list_every_key(tmp_path, torchscript):
     _save_checkpoint(tmp_path, tie_word_embeddings=torchscript)
-    _update_config(tmp_path / "config.json", torchscript=torchscript)
     prefix = "model.layers.1.mlp.down_proj."
     expected = [k for k, _ in _load(tmp_path).model.named_parameters() if k.startswith(prefix)]
+    _update_config(tmp_path / "config.json", torchscript=torchscript)
     _drop_keys(tmp_path, prefix)  # the file holds packed names (U_packed, ...), the model unpacked ones
 
     with pytest.raises(RuntimeError, match="missing from the checkpoint") as err:
         _load(tmp_path)
 
     assert expected
+    assert "'lm_head.weight'" not in str(err.value)
     for key in expected:
         assert f"'{key}'" in str(err.value)
 
@@ -128,6 +129,16 @@ def test_quant_mod_default_in_littlebit_config_wins_over_stale_model_config(tmp_
     with pytest.raises(ValueError, match="StaleModule"):
         _load(tmp_path)
     assert _load(tmp_path, quant_mod="LittleBitLinear").littlebit_config.quant_mod == "LittleBitLinear"
+
+
+def test_model_config_only_preserves_legacy_fields(tmp_path):
+    _save_checkpoint(tmp_path, min_split_dim=4)
+    (tmp_path / "littlebit_config.json").unlink()
+    _update_config(tmp_path / "config.json", itq_n_iter=30, num_expert=6)
+    config = _load(tmp_path).littlebit_config
+    assert config.min_split_dim == 4
+    assert config.itq_n_iter == 30
+    assert config.num_expert == 6
 
 
 def test_unknown_keyword_argument_raises(tmp_path):
@@ -188,6 +199,42 @@ def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch,
         monkeypatch.setattr(LlamaForCausalLM, "_tie_or_clone_weights", unrelated_head)
         with pytest.raises(RuntimeError, match="lm_head.weight"):
             _load(tmp_path)
+
+
+def test_modified_torchscript_clone_is_not_a_tied_weight(tmp_path, monkeypatch):
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    tie_weights = LlamaForCausalLM.tie_weights
+
+    def zero_head(self):
+        tie_weights(self)
+        with torch.no_grad():
+            self.get_output_embeddings().weight.zero_()
+
+    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", zero_head)
+    with pytest.raises(RuntimeError, match="lm_head.weight"):
+        _load(tmp_path)
+
+
+def test_later_tie_hook_cannot_replace_the_clone_with_an_equal_head(tmp_path, monkeypatch):
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    independent = load_file(tmp_path / "model.safetensors")["model.embed_tokens.weight"]
+
+    def replace_head(self):
+        self.lm_head.weight = torch.nn.Parameter(independent)
+
+    monkeypatch.setattr(LlamaForCausalLM, "_tie_weights", replace_head, raising=False)
+    with pytest.raises(RuntimeError, match="lm_head.weight"):
+        _load(tmp_path)
+
+
+def test_noop_torchscript_tie_does_not_supply_the_head(tmp_path, monkeypatch):
+    _save_checkpoint(tmp_path, tie_word_embeddings=True)
+    _update_config(tmp_path / "config.json", torchscript=True)
+    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", lambda self: None)
+    with pytest.raises(RuntimeError, match="lm_head.weight"):
+        _load(tmp_path)
 
 
 def test_untied_torchscript_checkpoint_requires_the_head(tmp_path):
