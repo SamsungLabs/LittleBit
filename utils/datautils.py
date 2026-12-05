@@ -112,14 +112,8 @@ def get_qat_dataset(name, tokenizer):
 
 
 def get_eval_loaders(name, tokenizer):
-    if tokenizer.bos_token_id != 1 or tokenizer.eos_token_id != 2:
-        try:
-            tokenizer.bos_token_id = 1
-            tokenizer.eos_token_id = 2
-            print(f"bos/eos tokens updated: {tokenizer.bos_token_id=},  {tokenizer.eos_token_id=}")
-        except AttributeError:
-            pass
-            print(f"bos/eos tokens unchanged: {tokenizer.bos_token_id=},  {tokenizer.eos_token_id=}")
+    # Use the tokenizer as given. eval.py passes this same object to lm-eval afterwards, so
+    # overriding its BOS/EOS ids here would change the zero-shot run as well (issue #31).
     if 'wikitext2' in name:
         return get_wikitext2(tokenizer)
     if 'ptb' in name:
@@ -369,9 +363,11 @@ def get_c4(tokenizer, seqlen=2048):
         while True:
             i = random.randint(0, len(valdata) - 1)
             tmp = tokenizer(valdata[i]['text'], return_tensors='pt')
-            if tmp.input_ids.shape[1] >= seqlen:
+            extra_tokens = tmp.input_ids.shape[1] - seqlen
+            if extra_tokens >= 0:
                 break
-        i = random.randint(0, tmp.input_ids.shape[1] - seqlen - 1)
+        # Keep the historical offset range and RNG draw for every longer document.
+        i = random.randint(0, extra_tokens - 1) if extra_tokens else 0
         j = i + seqlen
         valenc.append(tmp.input_ids[:, i:j])
     valenc = torch.hstack(valenc)
