@@ -1,4 +1,6 @@
 import os
+import warnings
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,6 +44,14 @@ class LittleBitLinear(nn.Module):
             split_calc_float *= ratio_factor
 
         final_split_dim = self._finalize_split_dim(split_calc_float, split_dim, min_split_dim)
+        # The factorization cannot have a higher rank than min(in, out): svd_lowrank returns at most that
+        # many components, so a larger split_dim trains at the smaller rank but saves the larger value,
+        # and the checkpoint then fails to load (issue #35).
+        max_rank = min(a, b)
+        if final_split_dim > max_rank:
+            warnings.warn(f"LittleBitLinear {a}->{b}: split_dim {final_split_dim} exceeds min(in, out); "
+                          f"capped at {max_rank}, so this layer uses fewer bits than eff_bit={eff_bit_target}.")
+            final_split_dim = max_rank
         self.split_dim = final_split_dim
 
         eff_bit_actual = self._compute_eff_bits(a, b, final_split_dim, residual)

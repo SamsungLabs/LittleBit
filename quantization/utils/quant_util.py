@@ -11,7 +11,9 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM
+from torch.overrides import TorchFunctionMode
+# Import the modeling runtime before constructing a skeleton under torch.device("meta").
+from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from quantization.modules import LittleBitLinear
 
@@ -258,7 +260,84 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     return final_state_dict, True
 
 
-def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str = "auto", fold: bool = True):
+def _loaded_parameters(model: nn.Module, missing) -> set:
+    """Keep the actual checkpoint-backed parameters alive across tie_weights()."""
+    missing_set = set(missing)
+    return {p for n, p in model.named_parameters(remove_duplicate=False) if n not in missing_set}
+
+
+class _EmbeddingClones(TorchFunctionMode):
+    """Keep direct clones alive so the final head can be checked after all tie hooks."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.clones = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if func in (torch.clone, torch.Tensor.clone):
+            source = args[0] if args else kwargs.get("input")
+            if isinstance(source, torch.Tensor) and source.dtype == self.source.dtype and source.is_set_to(self.source):
+                self.clones.append(result)
+        return result
+
+
+def _tie_weights(model, missing, loaded):
+    if not (missing and getattr(model.config, "torchscript", False)
+            and getattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", True)):
+        model.tie_weights()
+        return
+
+    output = model.get_output_embeddings()
+    previous = getattr(output, "weight", None)
+    source = model.get_input_embeddings().weight if previous is not None else None
+    if source not in loaded or previous in loaded:
+        model.tie_weights()
+        return
+
+    with _EmbeddingClones(source) as tracked:
+        model.tie_weights()
+    head = model.get_output_embeddings().weight
+    if (any(head.is_set_to(clone) for clone in tracked.clones)
+            and head.dtype == source.dtype
+            and torch.equal(head.contiguous().view(torch.uint8), source.contiguous().view(torch.uint8))):
+        loaded.add(head)
+
+
+def _check_missing_keys(model: nn.Module, missing, loaded: set, strict: bool):
+    """Fail on parameters the checkpoint did not provide.
+
+    A missing parameter keeps the zeros it was initialized with, so loading would otherwise succeed
+    with a silently broken layer. A missing key that tie_weights() pointed at a tensor read from the
+    checkpoint or a verified clone of it (lm_head.weight with tied embeddings) is fine. Tying can
+    also replace a loaded head with a missing, zero embedding, and that must still be reported.
+    Missing buffers only warn, since older checkpoints may predate a buffer.
+    """
+    if not missing:
+        return
+    params = dict(model.named_parameters(remove_duplicate=False))
+    missing_params = [k for k in missing if k in params and params[k] not in loaded]
+    missing_buffers = [k for k in missing if k not in params]
+    if missing_buffers:
+        print(f"WARNING: Missing buffers ({len(missing_buffers)}): {missing_buffers}")
+    if not missing_params:
+        return
+    msg = (f"{len(missing_params)} parameter(s) are missing from the checkpoint and would stay zero: "
+           f"{missing_params}")
+    if strict:
+        raise RuntimeError(msg + ". Check that the checkpoint is complete and that the quantization config "
+                           "matches it, or pass strict=False to load anyway.")
+    print(f"WARNING: {msg}")
+
+
+def load_quantized_model(model_path: str,
+                         quant_args,
+                         torch_dtype,
+                         device: str = "auto",
+                         fold: bool = True,
+                         strict: bool = True) -> PreTrainedModel:
     """
     Loads a pre-quantized model from a directory.
     Replaces `modeling.py` usage with dynamic `AutoModel` patching.
@@ -269,6 +348,7 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         torch_dtype: Data type for model parameters
         device: Target device (default: "auto")
         fold: Merge scales into the binary factors for faster inference (default: True)
+        strict: Raise if a parameter is not in the checkpoint instead of leaving it zero (default: True)
     """
     if not os.path.isdir(model_path):
         raise ValueError(f"Model path must be a directory: {model_path}")
@@ -279,6 +359,7 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
     # Automatically add quantization parameters to config
     quant_params = {
         "quant_func": getattr(quant_args, "quant_func", "STEBinary"),
+        "quant_mod": getattr(quant_args, "quant_mod", "LittleBitLinear"),
         "eff_bit": getattr(quant_args, "eff_bit", 1.0),
         "split_dim": getattr(quant_args, "split_dim", 1024),
         "residual": getattr(quant_args, "residual", False),
@@ -290,7 +371,7 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         "itq_n_iter": getattr(quant_args, "itq_n_iter", 50),
     }
     for key, value in quant_params.items():
-        if not hasattr(config, key):
+        if hasattr(quant_args, key) or not hasattr(config, key):
             setattr(config, key, value)
 
     # 1. Create Skeleton Model on Meta Device
@@ -323,14 +404,13 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
 
     # Load into model
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-    if missing:
-        print(f"WARNING: Missing keys: {missing[:10]}...")
+    loaded = _loaded_parameters(model, missing)
     if unexpected:
-        print(f"WARNING: Unexpected keys: {unexpected[:10]}...")
+        print(f"WARNING: Unexpected keys ({len(unexpected)}): {unexpected}")
 
     print("INFO: Tying model weights...")
     try:
-        model.tie_weights()
+        _tie_weights(model, missing, loaded)
     except Exception as e:
         print(f"WARN: tie_weights() failed: {e}")
 
@@ -345,7 +425,9 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
             model.lm_head.weight = nn.Parameter(torch.empty(w.shape, device="cpu", dtype=torch_dtype))
             model.lm_head.weight.data.zero_()
 
-    del state_dict
+    _check_missing_keys(model, missing, loaded, strict)
+
+    del state_dict, loaded
     gc.collect()
 
     # 4. Post-Process (Binarization Flag & casting)
@@ -378,7 +460,11 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         # Handle Parameters
         for param_name, param in list(module.named_parameters(recurse=False)):
             if param.device.type == 'meta':
-                # print(f"WARN: Materializing meta parameter '{name}.{param_name}' with zeros.")
+                full_name = f"{name}.{param_name}" if name else param_name
+                if strict:
+                    raise RuntimeError(f"Parameter '{full_name}' was never loaded (still on meta). "
+                                       f"Pass strict=False to zero-fill it instead.")
+                print(f"WARNING: Materializing meta parameter '{full_name}' with zeros.")
                 # Create new parameter on CPU and replace
                 new_param = nn.Parameter(torch.zeros_like(param, device="cpu", dtype=torch_dtype),
                                          requires_grad=param.requires_grad)
