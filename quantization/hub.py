@@ -11,6 +11,7 @@ Usage:
 """
 
 import os
+import re
 import json
 import gc
 import torch
@@ -18,10 +19,11 @@ import tempfile
 import shutil
 import argparse
 import torch.nn as nn
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from huggingface_hub import HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub import CommitOperationDelete, HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub.utils import filter_repo_objects
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from .utils.quant_util import load_quantized_model, apply_littlebit_patch
@@ -29,7 +31,67 @@ from .modules import LittleBitLinear
 
 
 TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt",
-                   "tokenizer.model"]
+                   "tokenizer.model", "added_tokens.json", "chat_template.jinja"]
+
+_WEIGHT_FILE = re.compile(r"model(?:-[0-9]{5}-of-[0-9]{5})?\.safetensors|model\.safetensors\.index\.json")
+
+
+def _obsolete_files(previous, generated, selected):
+    missing = previous - generated
+    weights = {name for name in generated if _WEIGHT_FILE.fullmatch(name)}
+    obsolete = set()
+    if weights and weights <= selected:
+        obsolete.update(name for name in missing if _WEIGHT_FILE.fullmatch(name))
+    if "tokenizer_config.json" in selected and "chat_template.jinja" in missing:
+        obsolete.add("chat_template.jinja")
+    return obsolete
+
+
+def _install_checkpoint(stage, destination, files):
+    for name in sorted(files, key=lambda name: name == "model.safetensors.index.json"):
+        target = destination / name
+        if target.parent.resolve() != target.parent:
+            raise ValueError(f"Cannot save through a linked directory: {target.parent}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (stage / name).replace(target)
+    previous = {path.name for path in destination.iterdir() if path.is_file()}
+    for name in _obsolete_files(previous, files, files):
+        (destination / name).unlink()
+
+
+class _CheckpointUploader(HfApi):
+    """Add deletions to upload_folder's commit after the SDK applies its upload filters."""
+
+    def __init__(self, token, generated, path_in_repo, delete_patterns):
+        super().__init__(token=token)
+        self.generated = generated
+        self.folder = PurePosixPath((path_in_repo or "").strip("/"))
+        self.delete_patterns = delete_patterns
+
+    def create_commit(self, repo_id, operations, *, revision=None, parent_commit=None, **kwargs):
+        # Hub 0.x lists main for upload_folder deletions with create_pr=True, even for a
+        # different target branch. Compute both sets of deletions against the actual parent.
+        info = self.model_info(repo_id, revision=parent_commit or revision, expand=["sha", "siblings"])
+        if info.siblings is None:
+            names = self.list_repo_files(repo_id, revision=info.sha)
+        else:
+            names = (entry.rfilename for entry in info.siblings)
+        remote = {}
+        for name in names:
+            path = PurePosixPath(name)
+            if self.folder in path.parents:
+                remote[path.relative_to(self.folder).as_posix()] = name
+
+        operations = list(operations)
+        selected = {PurePosixPath(op.path_in_repo).relative_to(self.folder).as_posix() for op in operations}
+        deletions = _obsolete_files(remote.keys(), self.generated, selected)
+        if self.delete_patterns:
+            deletions.update(filter_repo_objects(remote, allow_patterns=self.delete_patterns))
+        for name in sorted(deletions - selected):
+            if remote[name] != ".gitattributes":
+                operations.append(CommitOperationDelete(remote[name], is_folder=False))
+        return super().create_commit(repo_id=repo_id, operations=operations, revision=revision,
+                                     parent_commit=parent_commit or info.sha, **kwargs)
 
 
 @dataclass
@@ -93,7 +155,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         self.model = model
         self._littlebit_config = config
         self._base_model_id = base_model_id
-        self._source_dir = source_dir
+        self._source_dir = Path(source_dir).expanduser().resolve() if source_dir else None
 
     @property
     def config(self):
@@ -115,9 +177,15 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
               save_pretrained(), which also handles tied embeddings and sharding
             - tokenizer files from the directory the model was loaded from (if present)
         """
-        save_directory = Path(save_directory)
+        save_directory = Path(save_directory).resolve()
         save_directory.mkdir(parents=True, exist_ok=True)
+        # Transformers cleans shard-like filenames when saving into a populated directory.
+        with tempfile.TemporaryDirectory(dir=save_directory) as tmp:
+            stage = Path(tmp)
+            files = self._write_checkpoint(stage)
+            _install_checkpoint(stage, save_directory, files)
 
+    def _write_checkpoint(self, save_directory):
         # Save LittleBit quantization config
         quant_config_path = save_directory / "littlebit_config.json"
         with open(quant_config_path, "w") as f:
@@ -137,10 +205,15 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
 
         # Copy tokenizer files from the directory the model came from
         if self._source_dir:
-            for name in TOKENIZER_FILES:
-                src = Path(self._source_dir) / name
-                if src.is_file() and src.resolve() != (save_directory / name).resolve():
-                    shutil.copy(src, save_directory / name)
+            sources = [self._source_dir / name for name in TOKENIZER_FILES]
+            for directory in ("chat_templates", "additional_chat_templates"):
+                sources.extend((self._source_dir / directory).glob("*.jinja"))
+            for src in sources:
+                if src.is_file():
+                    target = save_directory / src.relative_to(self._source_dir)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, target)
+        return {p.relative_to(save_directory).as_posix() for p in save_directory.rglob("*") if p.is_file()}
 
     @classmethod
     def from_pretrained(
@@ -161,8 +234,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             kwargs.pop(k)
 
         # Download from Hub if this looks like a Hub model ID
-        local_path = pretrained_model_name_or_path
-        if not os.path.isdir(pretrained_model_name_or_path):
+        local_path = os.path.expanduser(pretrained_model_name_or_path)
+        if not os.path.isdir(local_path):
             try:
                 # Use snapshot_download to pull the entire repository securely into cache
                 local_dir = snapshot_download(
@@ -310,8 +383,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         """
         Push the model to HuggingFace Hub.
 
-        Saves the quantization config, model weights, tokenizer files and a README into one directory,
-        then uploads that directory as is.
+        Uploads the generated files in one commit. Uploading a complete set of weights also
+        removes obsolete LittleBit weight files at the destination.
 
         Args:
             repo_id: Repository ID (e.g., "username/my-littlebit-model")
@@ -319,48 +392,55 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             commit_message: Git commit message for the push
             private: Create repository as private
             token: HuggingFace API token (uses cached token if None)
-            local_dir: Optional directory to prepare the files in; it is kept after the push
-            **kwargs: Passed to `HfApi.upload_folder` (e.g. revision, create_pr)
+            local_dir: Optional directory to keep a copy of the files prepared for upload
+            **kwargs: HfApi.upload_folder options, including revision (or branch), create_pr,
+                path_in_repo, allow_patterns, ignore_patterns and delete_patterns. run_as_future=True
+                returns a Future and retains the serialized checkpoint until the upload finishes.
 
         Returns:
-            URL of the commit on the Hub
+            The SDK's CommitInfo, or a Future resolving to it with run_as_future=True.
 
         Example:
             >>> model.push_to_hub("my-littlebit-7b-0.1bpw", private=True)
         """
-        create_repo(repo_id, exist_ok=True, private=private, token=token)
-
-        # Prepare save directory
-        if local_dir:
-            save_dir = Path(local_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            save_dir = Path(tempfile.mkdtemp())
-
+        branch = kwargs.pop("branch", None)
+        revision = kwargs.pop("revision", None)
+        if branch is not None and revision is not None and branch != revision:
+            raise ValueError("branch and revision must identify the same revision")
+        run_as_future = kwargs.pop("run_as_future", False)
+        # ModelHubMixin.save_pretrained(push_to_hub=True) supplies both options.
+        kwargs.pop("model_card_kwargs", None)
+        kwargs.pop("config", None)
+        repo_id = create_repo(repo_id, exist_ok=True, private=private, token=token).repo_id
+        destination = Path(local_dir).resolve() if local_dir else None
+        if destination is not None:
+            destination.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory()
         try:
-            # Save all files
-            self._save_pretrained(save_dir)
+            stage = Path(tmp.name)
+            files = self._write_checkpoint(stage)
+            (stage / "README.md").write_text(self._generate_readme(repo_id), encoding="utf-8")
+            files.add("README.md")
+            if destination is not None:
+                # Keep an independent upload snapshot if the caller reuses or edits local_dir.
+                with tempfile.TemporaryDirectory(dir=destination) as local_stage:
+                    shutil.copytree(stage, local_stage, dirs_exist_ok=True)
+                    _install_checkpoint(Path(local_stage), destination, files)
+            api = _CheckpointUploader(token, files, kwargs.get("path_in_repo"), kwargs.pop("delete_patterns", None))
 
-            # Add README with model metadata
-            readme_content = self._generate_readme(repo_id)
+            def upload():
+                with tmp:
+                    return api.upload_folder(repo_id=repo_id, folder_path=stage, repo_type="model",
+                                             revision=revision or branch, commit_message=commit_message, **kwargs)
 
-            with open(save_dir / "README.md", "w") as f:
-                f.write(readme_content)
-
-            # Upload exactly this directory. PyTorchModelHubMixin.push_to_hub would save the model again
-            # into its own temporary directory and upload that, without the README written above.
-            return HfApi(token=token).upload_folder(
-                repo_id=repo_id,
-                repo_type="model",
-                folder_path=str(save_dir),
-                commit_message=commit_message,
-                **kwargs,
-            )
-
-        finally:
-            # Cleanup temp directory if we created it
-            if not local_dir and save_dir.exists():
-                shutil.rmtree(save_dir, ignore_errors=True)
+            if run_as_future:
+                future = api.run_as_future(upload)
+                future.add_done_callback(lambda done: tmp.cleanup() if done.cancelled() else None)
+                return future
+            return upload()
+        except BaseException:
+            tmp.cleanup()
+            raise
 
     def to(self, *args, **kwargs):
         """Delegate to() call to underlying model."""

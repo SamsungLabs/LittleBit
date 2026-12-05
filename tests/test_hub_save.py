@@ -1,13 +1,14 @@
 """Regression tests for LittleBitModel save / push_to_hub (issue #37). Run with `python -m pytest tests`.
 
-They run offline on CPU with a tiny random Llama; the Hub API is replaced by a fake.
+They run offline on CPU with a tiny random Llama. The SDK builds the upload against a local repository fixture.
 """
 import argparse
 import json
 import os
 import sys
-from threading import Event
+from functools import partial
 from pathlib import Path
+from threading import Event
 from unittest.mock import create_autospec
 
 import pytest
@@ -95,6 +96,10 @@ def test_tokenizer_round_trip_after_chdir(tmp_path, monkeypatch):
     tokenizer.chat_template = "{{ messages[0].content }}"
     tokenizer.save_pretrained(src, save_raw_chat_template=True)
     (src / "added_tokens.json").write_text('{"<extra>": 1}')
+    named = src / "chat_templates"
+    named.mkdir()
+    (named / "tools.jinja").write_text("tool template")
+    (named / "notes.txt").write_text("private")
     monkeypatch.chdir(tmp_path)
     model = _load("src", fold=True)
     monkeypatch.chdir(src)
@@ -103,6 +108,8 @@ def test_tokenizer_round_trip_after_chdir(tmp_path, monkeypatch):
     saved = AutoTokenizer.from_pretrained(out)
     assert saved.apply_chat_template([{"role": "user", "content": "hello"}], tokenize=False) == "hello"
     assert (out / "added_tokens.json").read_bytes() == (src / "added_tokens.json").read_bytes()
+    assert (out / "chat_templates" / "tools.jinja").read_text() == "tool template"
+    assert not (out / "chat_templates" / "notes.txt").exists()
 
 
 def test_save_replaces_sharded_weights_in_place(tmp_path):
@@ -127,8 +134,9 @@ def remote(tmp_path, monkeypatch):
     repo.mkdir()
     url = RepoUrl("https://huggingface.co/user/littlebit-tiny")
     monkeypatch.setattr(hub, "create_repo", create_autospec(hub.create_repo, return_value=url))
+    monkeypatch.setattr(HfApi, "_validate_yaml", create_autospec(HfApi._validate_yaml))
 
-    def model_info(api, repo_id, *, revision=None):
+    def model_info(api, repo_id, *, revision=None, expand=None):
         assert repo_id == url.repo_id
         return ModelInfo(id=repo_id, sha="a" * 40, siblings=[
             {"rfilename": path.relative_to(repo).as_posix()} for path in repo.rglob("*") if path.is_file()
@@ -146,7 +154,8 @@ def remote(tmp_path, monkeypatch):
                 with op.as_file() as f:
                     dest.write_bytes(f.read())
         return CommitInfo(commit_url=f"{url}/commit/fake", commit_message=commit_message,
-                          commit_description="", oid="fake")
+                          commit_description="", oid="fake",
+                          pr_url=f"{url}/discussions/1" if kwargs.get("create_pr") else None)
 
     info = create_autospec(HfApi.model_info, side_effect=model_info)
     commits = create_autospec(HfApi.create_commit, side_effect=commit)
@@ -167,6 +176,8 @@ def test_push_to_hub_uploads_the_prepared_directory(tmp_path, remote, revision_o
     user_weights.write_bytes(b"keep")
     outside = repo / index.name
     outside.write_bytes(b"keep")
+    (repo / "old.log").write_text("keep")
+    (destination / "old.log").write_text("remove")
     local = tmp_path / "local"
     local.mkdir()
     for name in ["training_args.bin", "tokenizer.json"]:
@@ -177,16 +188,21 @@ def test_push_to_hub_uploads_the_prepared_directory(tmp_path, remote, revision_o
     model = _load(src, fold=True)
 
     result = model.push_to_hub("littlebit-tiny", commit_message="test push", local_dir=local,
-                               path_in_repo="export", create_pr=True, **{revision_option: "release"})
+                               path_in_repo="export", create_pr=True, delete_patterns="*.log",
+                               **{revision_option: "release"})
 
     assert result.commit_url == "https://huggingface.co/user/littlebit-tiny/commit/fake"
+    assert str(result) == "https://huggingface.co/user/littlebit-tiny/tree/refs%2Fpr%2F1/export"
     assert result.commit_message == "test push"
     assert commits.call_count == 1
     assert info.call_args.kwargs["revision"] == commits.call_args.kwargs["revision"] == "release"
     assert commits.call_args.kwargs["create_pr"] is True
+    assert commits.call_args.kwargs["parent_commit"] == "a" * 40
     assert not index.exists()
     assert not any((destination / shard).exists() for shard in old_shards)
     assert outside.read_bytes() == user_weights.read_bytes() == b"keep"
+    assert (repo / "old.log").read_text() == "keep"
+    assert not (destination / "old.log").exists()
     for name in ["training_args.bin", "tokenizer.json"]:
         assert (local / name).read_bytes() == b"local only"
         assert not (destination / name).exists()
@@ -201,15 +217,69 @@ def test_filtered_push_preserves_remote_checkpoint(tmp_path, remote, filters):
     repo, _, _ = remote
     _save_checkpoint(repo, max_shard_size="20KB")
     weights = {file: file.read_bytes() for file in repo.glob("model*")}
+    (repo / "reports").mkdir()
+    (repo / "reports" / "old.txt").write_text("old")
+    (repo / ".gitattributes").write_text("keep")
     src = tmp_path / "src"
     src.mkdir()
     _save_checkpoint(src, seed=1)
-    _load(src, fold=True).push_to_hub("littlebit-tiny", **filters)
+    _load(src, fold=True).push_to_hub("littlebit-tiny", delete_patterns=["reports/*.txt", ".gitattributes"], **filters)
     assert (repo / "README.md").is_file()
+    assert not (repo / "reports" / "old.txt").exists()
+    assert (repo / ".gitattributes").read_text() == "keep"
     assert {file: file.read_bytes() for file in repo.glob("model*")} == weights
 
 
-def test_async_upload_owns_staged_files_until_commit_finishes(tmp_path, remote, monkeypatch):
+def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote):
+    repo, _, _ = remote
+    src, local = tmp_path / "src", tmp_path / "export"
+    src.mkdir()
+    local.mkdir()
+    _save_checkpoint(src)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"hello": 0})))
+    tokenizer.chat_template = "{{ messages[0].content }}"
+    tokenizer.save_pretrained(src)
+    assert not (src / "chat_template.jinja").exists()
+    model = _load(src, fold=True)
+    for destination in [local, repo]:
+        (destination / "chat_template.jinja").write_text("stale")
+        (destination / "custom.jinja").write_text("keep")
+
+    model.save_pretrained(tmp_path / "mixin", push_to_hub=True, repo_id="littlebit-tiny", allow_patterns="README.md")
+    assert (repo / "chat_template.jinja").read_text() == "stale"
+    model.save_pretrained(local)
+    model.push_to_hub("littlebit-tiny")
+    for destination in [local, repo]:
+        saved = AutoTokenizer.from_pretrained(destination)
+        assert saved.apply_chat_template([{"role": "user", "content": "hello"}], tokenize=False) == "hello"
+        assert (destination / "custom.jinja").read_text() == "keep"
+
+
+def test_sharded_export_replaces_single_file(tmp_path, remote, monkeypatch):
+    repo, _, _ = remote
+    _save_checkpoint(repo, seed=1)
+    _save_checkpoint(tmp_path)
+    model = _load(tmp_path, fold=True)
+    monkeypatch.setattr(model.model, "save_pretrained", partial(model.model.save_pretrained, max_shard_size="20KB"))
+    model.push_to_hub("littlebit-tiny", local_dir=tmp_path)
+    for destination in [tmp_path, repo]:
+        assert not (destination / "model.safetensors").exists()
+        index = json.loads((destination / "model.safetensors.index.json").read_text())
+        assert len(set(index["weight_map"].values())) > 1
+        assert torch.equal(_logits(_load(destination, fold=True)), _logits(model))
+
+
+def test_conflicting_branch_and_revision_fail_before_saving(tmp_path, remote):
+    _save_checkpoint(tmp_path)
+    model = _load(tmp_path, fold=True)
+    with pytest.raises(ValueError, match="branch and revision"):
+        model.push_to_hub("littlebit-tiny", branch="a", revision="b", local_dir=tmp_path / "export")
+    hub.create_repo.assert_not_called()
+    assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_async_upload_owns_staged_files_until_commit_finishes(tmp_path, remote, fail):
     repo, _, commits = remote
     _save_checkpoint(tmp_path)
     started, release = Event(), Event()
@@ -221,16 +291,49 @@ def test_async_upload_owns_staged_files_until_commit_finishes(tmp_path, remote, 
         stages.append(Path(next(op.path_or_fileobj for op in operations if isinstance(op, CommitOperationAdd))).parent)
         started.set()
         assert release.wait(10)
+        if fail:
+            raise RuntimeError("commit failed")
         return original(*args, **kwargs)
 
     commits.mock.side_effect = delayed
     model = _load(tmp_path, fold=True)
-    future = model.push_to_hub("littlebit-tiny", run_as_future=True)
+    local = tmp_path / "local"
+    future = model.push_to_hub("littlebit-tiny", run_as_future=True, local_dir=local)
     try:
         assert started.wait(10)
         assert (stages[0] / "model.safetensors").is_file()
+        (local / "model.safetensors").write_bytes(b"local edits")
     finally:
         release.set()
-    assert future.result(timeout=10).oid == "fake"
+    if fail:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            future.result(timeout=10)
+    else:
+        assert future.result(timeout=10).oid == "fake"
+        assert torch.equal(_logits(_load(repo, fold=True)), _logits(model))
     assert not stages[0].exists()
-    assert torch.equal(_logits(_load(repo, fold=True)), _logits(model))
+
+
+def test_cancel_queued_upload_releases_snapshot(tmp_path, remote, monkeypatch):
+    _, _, commits = remote
+    _save_checkpoint(tmp_path)
+    model = _load(tmp_path, fold=True)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setattr(hub.tempfile, "tempdir", str(staging))
+    release = Event()
+    schedule = HfApi.run_as_future
+
+    def queue_after_blocker(api, upload):
+        schedule(api, release.wait, 10)
+        return schedule(api, upload)
+
+    monkeypatch.setattr(HfApi, "run_as_future", queue_after_blocker)
+    try:
+        future = model.push_to_hub("littlebit-tiny", run_as_future=True)
+        assert any(staging.iterdir())
+        assert future.cancel()
+        assert not any(staging.iterdir())
+        commits.assert_not_called()
+    finally:
+        release.set()
