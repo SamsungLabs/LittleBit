@@ -34,15 +34,32 @@ def _run_cli(monkeypatch, model, tokenizer, *args):
     ({}, [], 768),
     ({"max_position_embeddings": 8192}, ["--seqlen", "4096"], 4096),
 ])
-def test_harness_only_seqlen(monkeypatch, config, args, expected):
-    model = torch.nn.Linear(1, 1)
+def test_ppl_window_and_harness_context(monkeypatch, config, args, expected):
+    windows = []
+
+    class Model(torch.nn.Embedding):
+        def forward(self, input_ids, use_cache=False):
+            windows.append(input_ids.shape[1])
+            return {"logits": super().forward(input_ids)}
+
+    model = Model(3, 3)
     model.config = SimpleNamespace(**config)
     tokenizer = SimpleNamespace(model_max_length=768)
-    assert _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "", *args) == expected
+    corpus = SimpleNamespace(input_ids=torch.zeros(1, 4096, dtype=torch.long))
+    monkeypatch.setattr(datautils, "get_wikitext2", lambda _: corpus)
+    harness_length = _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "wikitext2", *args)
+    assert set(windows) == {expected}
+    assert harness_length == (expected if args else None)
+
+
+def test_harness_only_leaves_room_for_long_generation(monkeypatch):
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(max_position_embeddings=4096)
+    assert _run_cli(monkeypatch, model, None, "--ppl_task", "") is None
 
 
 @pytest.mark.parametrize(("args", "expected"), [([], 32), (["--seqlen", "16"], 16)])
-def test_c4_new_ppl_and_harness_share_seqlen(monkeypatch, args, expected):
+def test_c4_new_ppl_uses_model_context_or_explicit_override(monkeypatch, args, expected):
     config = GPT2Config(n_positions=32, n_layer=1, n_head=1, n_embd=8, vocab_size=2)
     model = GPT2LMHeadModel(config)
     batches = []
@@ -55,7 +72,7 @@ def test_c4_new_ppl_and_harness_share_seqlen(monkeypatch, args, expected):
 
     length = _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "c4-new", "--batch_size", "64", *args)
 
-    assert length == expected
+    assert length == (expected if args else None)
     assert batches == [(64, expected)] * (corpus.numel() // (64 * expected))
 
 

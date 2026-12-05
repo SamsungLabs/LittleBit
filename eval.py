@@ -21,7 +21,7 @@ def str2bool(value):
         raise argparse.ArgumentTypeError(f'Boolean value expected: {value}')
 
 
-def _default_eval_seqlen(model, tokenizer):
+def _default_ppl_seqlen(model, tokenizer):
     model = getattr(model, "module", model)
     config = getattr(model, "config", None)
     fields = ("n_ctx", "max_position_embeddings", "n_positions")
@@ -46,11 +46,10 @@ def evaluate_model(
     seqlen=None,
 ):
     results = {}
-    if seqlen is None:
-        seqlen = _default_eval_seqlen(model, tokenizer)
 
     # --- PPL Evaluation ---
     if eval_ppl:
+        ppl_seqlen = _default_ppl_seqlen(model, tokenizer) if seqlen is None else seqlen
         datasets = eval_ppl.split(",")
         for dataset in datasets:
             msg = f"[INFO] Starting PPL eval for: {dataset}"
@@ -64,10 +63,10 @@ def evaluate_model(
                 print(f"Failed to load PPL dataset {dataset}: {e}")
                 continue
 
-            print(f"PPL {dataset}: seqlen={seqlen}")
-            nsamples = testenc.numel() // seqlen
+            print(f"PPL {dataset}: seqlen={ppl_seqlen}")
+            nsamples = testenc.numel() // ppl_seqlen
             if nsamples == 0:
-                print(f"Not enough data for PPL evaluation on {dataset} with seqlen {seqlen}. Skipping.")
+                print(f"Not enough data for PPL evaluation on {dataset} with seqlen {ppl_seqlen}. Skipping.")
                 continue
 
             model.eval()
@@ -78,16 +77,16 @@ def evaluate_model(
             for i in tqdm(range(0, nsamples, batch_size),
                           disable=not (accelerator is None or accelerator.is_local_main_process)):
                 bs = min(batch_size, nsamples - i)
-                batch = testenc[:, (i * seqlen):((i + bs) * seqlen)].view(bs, seqlen).to(device)
+                batch = testenc[:, (i * ppl_seqlen):((i + bs) * ppl_seqlen)].view(bs, ppl_seqlen).to(device)
                 outputs = model(batch, use_cache=False)
                 logits = outputs.logits if hasattr(outputs, "logits") else outputs["logits"]
 
-                # Shift the labels rather than the logits, so the (bs, seqlen, vocab) logits are not copied
+                # Shift the labels rather than the logits, so the (bs, ppl_seqlen, vocab) logits are not copied
                 labels = F.pad(batch[:, 1:], (0, 1), value=-100)
                 loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1), reduction="none")
                 nlls.append(loss.float().sum())
 
-            ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * (seqlen - 1)))
+            ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * (ppl_seqlen - 1)))
             out_msg = f"[{dataset}] PPL = {ppl.item():.4f}"
             if accelerator: accelerator.print(out_msg)
             else: print(out_msg)
@@ -234,7 +233,8 @@ if __name__ == "__main__":
     parser.add_argument("--num_fewshot", type=int, default=0)
     parser.add_argument("--limit", type=int, default=-1)
     parser.add_argument("--seqlen", type=int,
-                        help="Sequence length for PPL and lm-eval (defaults to the model context length, capped at 2048)")
+                        help="Sequence length override for PPL and lm-eval. By default PPL uses up to 2048 tokens "
+                             "and lm-eval uses its model context.")
 
     args = parser.parse_args()
     main(args)
