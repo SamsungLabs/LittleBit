@@ -8,10 +8,6 @@ Usage:
     from quantization.hub import LittleBitModel
     model = LittleBitModel.from_pretrained("username/littlebit-llama-7b-0.1bpw")
     model.push_to_hub("username/my-littlebit-model")
-
-    # Via AutoModelForCausalLM (requires proper config.json with auto_map)
-    from transformers import AutoModelForCausalLM
-    model = AutoModelForCausalLM.from_pretrained("username/littlebit-llama-7b-0.1bpw")
 """
 
 import os
@@ -25,11 +21,15 @@ import torch.nn as nn
 from pathlib import Path
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from huggingface_hub import PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub import HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from .utils.quant_util import load_quantized_model, apply_littlebit_patch
 from .modules import LittleBitLinear
+
+
+TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt",
+                   "tokenizer.model"]
 
 
 @dataclass
@@ -58,8 +58,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     LittleBit model wrapper with native HuggingFace Hub support.
     
     This class wraps a quantized model and provides native `from_pretrained()` and 
-    `push_to_hub()` methods. It also supports `AutoModelForCausalLM.from_pretrained()`
-    when the model has proper `auto_map` configuration in `config.json`.
+    `push_to_hub()` methods. Saved models are loaded with `LittleBitModel.from_pretrained()`; the
+    quantized layers are not registered with `transformers.AutoModelForCausalLM`.
 
     Usage:
         >>> from quantization.hub import LittleBitModel
@@ -70,12 +70,6 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         ...     torch_dtype=torch.bfloat16
         ... )
         >>> 
-        >>> # Or via AutoModel (requires auto_map in config.json)
-        >>> from transformers import AutoModelForCausalLM
-        >>> model = AutoModelForCausalLM.from_pretrained(
-        ...     "username/littlebit-llama-7b-0.1bpw"
-        ... )
-        >>> 
         >>> # Push to Hub
         >>> model.push_to_hub("username/my-littlebit-model")
     """
@@ -84,6 +78,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         model: torch.nn.Module,
         config: LittleBitConfig,
         base_model_id: Optional[str] = None,
+        source_dir: Optional[str] = None,
     ):
         """
         Initialize the LittleBit wrapper.
@@ -92,11 +87,13 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             model: The underlying quantized PyTorch model
             config: LittleBit quantization configuration
             base_model_id: Original model ID (e.g., "meta-llama/Llama-2-7b")
+            source_dir: Directory the model was loaded from; tokenizer files are copied from it on save
         """
         super().__init__()
         self.model = model
         self._littlebit_config = config
         self._base_model_id = base_model_id
+        self._source_dir = source_dir
 
     @property
     def config(self):
@@ -114,9 +111,9 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         
         Saves:
             - littlebit_config.json: Quantization parameters
-            - config.json: Model config with auto_map for AutoModel support
-            - model.safetensors or model_state.pt: Model weights
-            - tokenizer files (if present)
+            - config.json, generation_config.json, model.safetensors: written by transformers'
+              save_pretrained(), which also handles tied embeddings and sharding
+            - tokenizer files from the directory the model was loaded from (if present)
         """
         save_directory = Path(save_directory)
         save_directory.mkdir(parents=True, exist_ok=True)
@@ -132,51 +129,18 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             with open(base_config_path, "w") as f:
                 json.dump({"model_id": self._base_model_id}, f, indent=2)
 
-        # Update and save model config with auto_map
-        model_config = dict(self.model.config)
-        model_config["auto_map"] = {"AutoModelForCausalLM": "quantization.hub.LittleBitModel"}
+        # Keep the quantization params in config.json too (from_pretrained falls back to them), the same
+        # way main.py saves. No auto_map: the quantized model cannot be built by AutoModelForCausalLM.
+        for key, value in self._littlebit_config.to_dict().items():
+            setattr(self.model.config, key, value)
+        self.model.save_pretrained(save_directory, safe_serialization=True)
 
-        # Add quantization params to config for auto-detection
-        model_config["quant_func"] = self._littlebit_config.quant_func
-        model_config["eff_bit"] = self._littlebit_config.eff_bit
-        model_config["split_dim"] = self._littlebit_config.split_dim
-        model_config["residual"] = self._littlebit_config.residual
-        model_config["use_itq"] = self._littlebit_config.use_itq
-        model_config["itq_n_iter"] = self._littlebit_config.itq_n_iter
-
-        config_path = save_directory / "config.json"
-        with open(config_path, "w") as f:
-            json.dump(model_config, f, indent=2)
-
-        # Save weights as safetensors (preferred format)
-        try:
-            from safetensors.torch import save_file
-            state_dict = self.model.state_dict()
-            save_file(state_dict, str(save_directory / "model.safetensors"))
-        except ImportError:
-            # Fallback to torch.save
-            state_dict = self.model.state_dict()
-            torch.save(state_dict, save_directory / "model_state.pt")
-
-        # Create/Update sharded index if needed
-        index_file = save_directory / "model.safetensors.index.json"
-        if not index_file.exists():
-            # Create a minimal index file for single-shard model
-            weight_map = {key: "model.safetensors" for key in self.model.state_dict().keys()}
-            with open(index_file, "w") as f:
-                json.dump(
-                    {
-                        "metadata": {
-                            "total_size": sum(p.numel() * p.element_size() for p in self.model.parameters())
-                        },
-                        "weight_map": weight_map
-                    }, f, indent=2)
-
-        # Copy tokenizer files if they exist
-        tokenizer_files = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.json"]
-        for tf in tokenizer_files:
-            if os.path.exists(tf):
-                shutil.copy(tf, save_directory / tf)
+        # Copy tokenizer files from the directory the model came from
+        if self._source_dir:
+            for name in TOKENIZER_FILES:
+                src = Path(self._source_dir) / name
+                if src.is_file() and src.resolve() != (save_directory / name).resolve():
+                    shutil.copy(src, save_directory / name)
 
     @classmethod
     def from_pretrained(
@@ -268,7 +232,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
                 base_info = json.load(f)
             base_model_id = base_info.get("model_id")
 
-        return cls(model, config, base_model_id=base_model_id)
+        return cls(model, config, base_model_id=base_model_id, source_dir=local_path)
 
     def _generate_readme(self, repo_id: str) -> str:
         """Generate README.md content with model metadata."""
@@ -299,14 +263,9 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
 
             # Usage
             "## Usage\n\n"
-            "Load the model using `transformers.AutoModelForCausalLM`:\n\n"
+            "Load the model with `LittleBitModel` from the LittleBit repository:\n\n"
             f"```python\n"
-            f"from transformers import AutoModelForCausalLM\n\n"
-            f"model = AutoModelForCausalLM.from_pretrained(\"{repo_id}\")\n"
-            f"```\n\n"
-            "Or with explicit `LittleBitModel`:\n\n"
-            f"```python\n"
-            f"from quantization import LittleBitModel\n\n"
+            f"from quantization.hub import LittleBitModel\n\n"
             f"model = LittleBitModel.from_pretrained(\"{repo_id}\")\n"
             f"```\n",
 
@@ -350,29 +309,26 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     ) -> str:
         """
         Push the model to HuggingFace Hub.
-        
-        Automatically saves quantization config and model weights, then pushes
-        to the Hub with appropriate metadata.
+
+        Saves the quantization config, model weights, tokenizer files and a README into one directory,
+        then uploads that directory as is.
 
         Args:
             repo_id: Repository ID (e.g., "username/my-littlebit-model")
-            use_temp_dir: Use temporary directory for preparation
+            use_temp_dir: Kept for compatibility. A temporary directory is used unless local_dir is given.
             commit_message: Git commit message for the push
             private: Create repository as private
             token: HuggingFace API token (uses cached token if None)
-            local_dir: Optional alternative directory for local save before push
+            local_dir: Optional directory to prepare the files in; it is kept after the push
+            **kwargs: Passed to `HfApi.upload_folder` (e.g. revision, create_pr)
 
         Returns:
-            URL of the pushed repository
+            URL of the commit on the Hub
 
         Example:
             >>> model.push_to_hub("my-littlebit-7b-0.1bpw", private=True)
         """
-        # Create repo (may error if already exists, that's fine)
-        try:
-            create_repo(repo_id, exist_ok=True, private=private, token=token)
-        except Exception:
-            pass  # Repo may already exist
+        create_repo(repo_id, exist_ok=True, private=private, token=token)
 
         # Prepare save directory
         if local_dir:
@@ -391,15 +347,15 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             with open(save_dir / "README.md", "w") as f:
                 f.write(readme_content)
 
-            # Upload to Hub
-            api_url = super().push_to_hub(
+            # Upload exactly this directory. PyTorchModelHubMixin.push_to_hub would save the model again
+            # into its own temporary directory and upload that, without the README written above.
+            return HfApi(token=token).upload_folder(
                 repo_id=repo_id,
+                repo_type="model",
+                folder_path=str(save_dir),
                 commit_message=commit_message,
-                token=token,
-                use_temp_dir=use_temp_dir,
                 **kwargs,
             )
-            return api_url
 
         finally:
             # Cleanup temp directory if we created it
@@ -463,7 +419,3 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
     def generate(self, *args, **kwargs):
         """Delegate generate() to underlying model."""
         return self.model.generate(*args, **kwargs)
-
-    def forward(self, *args, **kwargs):
-        """Delegate forward pass to underlying model."""
-        return self.model.forward(*args, **kwargs)
