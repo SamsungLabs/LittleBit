@@ -40,7 +40,14 @@ def _obsolete_files(previous, generated, selected):
     missing = previous - generated
     weights = {name for name in generated if _WEIGHT_FILE.fullmatch(name)}
     obsolete = set()
-    if weights and weights <= selected:
+    selected_weights = weights & selected
+    if selected_weights:
+        if selected_weights != weights:
+            raise ValueError(
+                f"Upload filters selected a partial checkpoint ({len(selected_weights)} of {len(weights)} weight files). "
+                "Adjust allow_patterns or ignore_patterns to include the index and every shard, "
+                "or exclude both *.safetensors and *.safetensors.index.json for a metadata-only upload."
+            )
         obsolete.update(name for name in missing if _WEIGHT_FILE.fullmatch(name))
     if "tokenizer_config.json" in selected and "chat_template.jinja" in missing:
         obsolete.add("chat_template.jinja")
@@ -384,7 +391,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         Push the model to HuggingFace Hub.
 
         Uploads the generated files in one commit. Uploading a complete set of weights also
-        removes obsolete LittleBit weight files at the destination.
+        removes obsolete LittleBit weight files at the destination. Upload filters must select
+        all generated weight files or none. Explicit delete_patterns still apply to metadata-only uploads.
 
         Args:
             repo_id: Repository ID (e.g., "username/my-littlebit-model")

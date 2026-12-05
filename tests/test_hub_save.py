@@ -269,6 +269,51 @@ def test_sharded_export_replaces_single_file(tmp_path, remote, monkeypatch):
         assert torch.equal(_logits(_load(destination, fold=True)), _logits(model))
 
 
+@pytest.mark.parametrize("filters", [
+    {"ignore_patterns": "*.safetensors"},
+    {"allow_patterns": "*.safetensors"},
+    {"allow_patterns": "model-00001-of-*.safetensors", "delete_patterns": "*"},
+    {"ignore_patterns": "model-00001-of-*.safetensors"},
+])
+def test_partial_sharded_upload_leaves_remote_untouched(tmp_path, remote, monkeypatch, filters):
+    repo, _, commits = remote
+    destination = repo / "export"
+    destination.mkdir()
+    _save_checkpoint(destination, seed=1)
+    before = {p.name: p.read_bytes() for p in destination.iterdir()}
+    _save_checkpoint(tmp_path)
+    model = _load(tmp_path, fold=True)
+    monkeypatch.setattr(model.model, "save_pretrained", partial(model.model.save_pretrained, max_shard_size="20KB"))
+
+    with pytest.raises(ValueError, match="partial checkpoint"):
+        model.push_to_hub("littlebit-tiny", path_in_repo="export", **filters)
+
+    commits.assert_not_called()
+    assert {p.name: p.read_bytes() for p in destination.iterdir()} == before
+
+
+@pytest.mark.parametrize("delete_patterns", [None, "model.safetensors"])
+def test_sharded_metadata_upload_honors_explicit_deletions(tmp_path, remote, monkeypatch, delete_patterns):
+    repo, _, commits = remote
+    _save_checkpoint(repo, seed=1)
+    weight = repo / "model.safetensors"
+    before = weight.read_bytes()
+    _save_checkpoint(tmp_path)
+    model = _load(tmp_path, fold=True)
+    monkeypatch.setattr(model.model, "save_pretrained", partial(model.model.save_pretrained, max_shard_size="20KB"))
+
+    model.push_to_hub("littlebit-tiny", ignore_patterns=["*.safetensors", "*.safetensors.index.json"],
+                      delete_patterns=delete_patterns)
+
+    commits.assert_called_once()
+    assert (repo / "README.md").is_file()
+    assert not (repo / "model.safetensors.index.json").exists()
+    if delete_patterns:
+        assert not weight.exists()
+    else:
+        assert weight.read_bytes() == before
+
+
 def test_conflicting_branch_and_revision_fail_before_saving(tmp_path, remote):
     _save_checkpoint(tmp_path)
     model = _load(tmp_path, fold=True)
