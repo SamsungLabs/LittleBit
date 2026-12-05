@@ -1,0 +1,58 @@
+"""Exercise the eval CLI offline with local models and a recording lm-eval entry point."""
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from datasets import Dataset
+from transformers import AutoModelForCausalLM, GPT2Config, GPT2LMHeadModel
+
+from utils import datautils
+
+
+def _run_cli(monkeypatch, model, tokenizer, *args):
+    harness = Mock(return_value={"results": {}})
+    evaluator = SimpleNamespace(simple_evaluate=harness)
+    monkeypatch.setitem(sys.modules, "lm_eval", SimpleNamespace(evaluator=evaluator))
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: model)
+    monkeypatch.setattr(datautils, "load_tokenizer", lambda _: tokenizer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["eval.py", "--fp_eval", "true", "--zeroshot_task", "boolq", *args])
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "eval.py"), run_name="__main__")
+    return harness.call_args.kwargs["model_args"]["max_length"]
+
+
+@pytest.mark.parametrize(("config", "args", "expected"), [
+    ({"n_ctx": 512}, [], 512),
+    ({"n_positions": 1024}, [], 1024),
+    ({"max_position_embeddings": 32768}, [], 2048),
+    ({"n_ctx": 2048, "max_position_embeddings": 512}, [], 512),
+    ({"n_ctx": None, "n_positions": 1024}, [], 1024),
+    ({}, [], 768),
+    ({"max_position_embeddings": 8192}, ["--seqlen", "4096"], 4096),
+])
+def test_harness_only_seqlen(monkeypatch, config, args, expected):
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(**config)
+    tokenizer = SimpleNamespace(model_max_length=768)
+    assert _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "", *args) == expected
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], 32), (["--seqlen", "16"], 16)])
+def test_c4_new_ppl_and_harness_share_seqlen(monkeypatch, args, expected):
+    config = GPT2Config(n_positions=32, n_layer=1, n_head=1, n_embd=8, vocab_size=2)
+    model = GPT2LMHeadModel(config)
+    batches = []
+    model.register_forward_pre_hook(lambda _, inputs: batches.append(tuple(inputs[0].shape)))
+
+    docs = Dataset.from_dict({"text": ["document"]})
+    monkeypatch.setattr(datautils, "load_dataset", lambda *a, **kw: docs)
+    tokenizer = Mock(return_value=SimpleNamespace(input_ids=torch.zeros(1, 8192, dtype=torch.long)))
+
+    length = _run_cli(monkeypatch, model, tokenizer, "--ppl_task", "c4-new", "--batch_size", "64", *args)
+
+    assert length == expected
+    assert batches == [(64, expected)] * 4

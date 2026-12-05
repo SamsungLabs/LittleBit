@@ -64,13 +64,19 @@ def _old_get_c4_windows(docs, tokenizer, seqlen):
     return torch.hstack(out)
 
 
-def test_get_c4_skips_documents_of_exactly_seqlen_tokens(monkeypatch):
+def test_get_c4_accepts_exact_windows_without_drawing_an_offset(monkeypatch):
     seqlen = 8
-    _patch_c4(monkeypatch, [seqlen] * 9 + [seqlen + 5])
+    docs = _patch_c4(monkeypatch, [seqlen] * 9)
+    document_draws = iter([0] * 256)
 
-    valenc = datautils.get_c4(_LengthTokenizer(), seqlen=seqlen)
+    def draw_document(low, high):
+        assert (low, high) == (0, len(docs) - 1)
+        return next(document_draws)
 
-    assert valenc.input_ids.shape == (1, 256 * seqlen)
+    monkeypatch.setattr(random, "randint", draw_document)
+    valenc = datautils.get_eval_loaders("c4", _LengthTokenizer(), seqlen=seqlen)
+
+    assert torch.equal(valenc.input_ids, torch.arange(seqlen).repeat(1, 256))
 
 
 def test_get_c4_windows_unchanged_when_no_document_is_exactly_seqlen(monkeypatch):
