@@ -12,7 +12,8 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 from torch.overrides import TorchFunctionMode
-from transformers import AutoConfig, AutoModelForCausalLM
+# Import the modeling runtime before constructing a skeleton under torch.device("meta").
+from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from quantization.modules import LittleBitLinear
 
@@ -336,7 +337,7 @@ def load_quantized_model(model_path: str,
                          torch_dtype,
                          device: str = "auto",
                          fold: bool = True,
-                         strict: bool = True):
+                         strict: bool = True) -> PreTrainedModel:
     """
     Loads a pre-quantized model from a directory.
     Replaces `modeling.py` usage with dynamic `AutoModel` patching.

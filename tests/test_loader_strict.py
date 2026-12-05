@@ -5,6 +5,7 @@ They run offline on CPU with a tiny random Llama saved the way main.py saves a t
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -67,6 +68,16 @@ def test_complete_checkpoint_loads(tmp_path, tie_word_embeddings):
 
     with torch.no_grad():
         assert torch.isfinite(model(torch.randint(0, 128, (1, 8))).logits).all()
+
+
+def test_load_in_a_fresh_python_process(tmp_path):
+    _save_checkpoint(tmp_path)
+    subprocess.run(
+        [sys.executable, "-c", "import sys, torch\nfrom quantization.hub import LittleBitModel\n"
+         "model = LittleBitModel.from_pretrained(sys.argv[1], torch_dtype=torch.float32, device='cpu')\n"
+         "assert torch.isfinite(model(torch.tensor([[1, 2]])).logits).all()", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], check=True,
+    )
 
 
 @pytest.mark.parametrize("torchscript", [False, True])
