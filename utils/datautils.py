@@ -112,14 +112,8 @@ def get_qat_dataset(name, tokenizer):
 
 
 def get_eval_loaders(name, tokenizer):
-    if tokenizer.bos_token_id != 1 or tokenizer.eos_token_id != 2:
-        try:
-            tokenizer.bos_token_id = 1
-            tokenizer.eos_token_id = 2
-            print(f"bos/eos tokens updated: {tokenizer.bos_token_id=},  {tokenizer.eos_token_id=}")
-        except AttributeError:
-            pass
-            print(f"bos/eos tokens unchanged: {tokenizer.bos_token_id=},  {tokenizer.eos_token_id=}")
+    # Use the tokenizer as given. eval.py passes this same object to lm-eval afterwards, so
+    # overriding its BOS/EOS ids here would change the zero-shot run as well (issue #31).
     if 'wikitext2' in name:
         return get_wikitext2(tokenizer)
     if 'ptb' in name:
@@ -369,7 +363,9 @@ def get_c4(tokenizer, seqlen=2048):
         while True:
             i = random.randint(0, len(valdata) - 1)
             tmp = tokenizer(valdata[i]['text'], return_tensors='pt')
-            if tmp.input_ids.shape[1] >= seqlen:
+            # Strictly longer: randint below needs shape[1] - seqlen - 1 >= 0. Keeping that bound
+            # (instead of widening it) leaves the sampled windows identical for every seed that worked before.
+            if tmp.input_ids.shape[1] > seqlen:
                 break
         i = random.randint(0, tmp.input_ids.shape[1] - seqlen - 1)
         j = i + seqlen

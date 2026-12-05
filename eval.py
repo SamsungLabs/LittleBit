@@ -57,6 +57,7 @@ def evaluate_model(
                 seqlen = getattr(actual_model.config, "n_ctx",
                                  getattr(actual_model.config, "max_position_embeddings", 2048))
 
+            print(f"PPL {dataset}: seqlen={seqlen}")
             nsamples = testenc.numel() // seqlen
             if nsamples == 0:
                 print(f"Not enough data for PPL evaluation on {dataset} with seqlen {seqlen}. Skipping.")
@@ -225,8 +226,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_fewshot", type=int, default=0)
     parser.add_argument("--limit", type=int, default=-1)
-    parser.add_argument("--seqlen", type=int, default=None,
-                        help="Sequence length for PPL evaluation (default: auto-detect from config)")
+    parser.add_argument("--seqlen", type=int, default=2048,
+                        help="Sequence length for PPL evaluation and lm-eval max_length (default: 2048, as in the paper)")
 
     args = parser.parse_args()
     main(args)
