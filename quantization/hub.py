@@ -32,6 +32,10 @@ from .utils.quant_util import load_quantized_model, apply_littlebit_patch
 from .modules import LittleBitLinear
 
 
+# Keyword arguments from_pretrained forwards to snapshot_download.
+_HUB_DOWNLOAD_KWARGS = {"cache_dir", "token"}
+
+
 @dataclass
 class LittleBitConfig:
     """Quantization configuration for LittleBit models."""
@@ -41,6 +45,7 @@ class LittleBitConfig:
     residual: bool = False
     kv_factor: float = 1.0
     min_split_dim: int = 8
+    quant_mod: str = "LittleBitLinear"
     use_itq: bool = False
     itq_n_iter: int = 50
 
@@ -185,16 +190,26 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         torch_dtype: torch.dtype = torch.bfloat16,
         device: str = "auto",
         fold: bool = True,
+        strict: bool = True,
         **kwargs,
     ) -> "LittleBitModel":
         """
         Load model from local path or HuggingFace Hub.
+
+        kwargs may be LittleBitConfig fields (they override the saved config) or Hub download
+        arguments (cache_dir, token). Anything else raises TypeError instead of being ignored.
+        With strict=True (default), a checkpoint that lacks a parameter raises instead of loading as zeros.
         """
         # 1. Separate quantization-related parameters from kwargs
         # (to prevent conflicts with HuggingFace Hub download logic)
         littlebit_kwargs = {k: v for k, v in kwargs.items() if k in LittleBitConfig.__dataclass_fields__}
         for k in list(littlebit_kwargs.keys()):
             kwargs.pop(k)
+        unknown = sorted(set(kwargs) - _HUB_DOWNLOAD_KWARGS)
+        if unknown:
+            raise TypeError(f"from_pretrained() got unexpected keyword argument(s) {unknown}. "
+                            f"Expected LittleBitConfig fields {sorted(LittleBitConfig.__dataclass_fields__)} "
+                            f"or Hub arguments {sorted(_HUB_DOWNLOAD_KWARGS)}.")
 
         # Download from Hub if this looks like a Hub model ID
         local_path = pretrained_model_name_or_path
@@ -258,6 +273,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             torch_dtype=torch_dtype,
             device=device,
             fold=fold,
+            strict=strict,
         )
 
         # Load base model info (Optional)

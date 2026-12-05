@@ -258,7 +258,39 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     return final_state_dict, True
 
 
-def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str = "auto", fold: bool = True):
+def _check_missing_keys(model: nn.Module, missing, strict: bool):
+    """Fail on parameters the checkpoint did not provide.
+
+    A missing parameter keeps the zeros it was initialized with, so loading would otherwise succeed
+    with a silently broken layer. Keys that tie_weights() filled (lm_head.weight with tied embeddings)
+    share their tensor with a loaded parameter and are not reported. Missing buffers only warn, since
+    older checkpoints may predate a buffer.
+    """
+    if not missing:
+        return
+    params = dict(model.named_parameters(remove_duplicate=False))
+    missing_set = set(missing)
+    loaded = {id(p) for n, p in params.items() if n not in missing_set}
+    missing_params = [k for k in missing if k in params and id(params[k]) not in loaded]
+    missing_buffers = [k for k in missing if k not in params]
+    if missing_buffers:
+        print(f"WARNING: Missing buffers ({len(missing_buffers)}): {missing_buffers}")
+    if not missing_params:
+        return
+    msg = (f"{len(missing_params)} parameter(s) are missing from the checkpoint and would stay zero: "
+           f"{missing_params}")
+    if strict:
+        raise RuntimeError(msg + ". Check that the checkpoint is complete and that the quantization config "
+                           "matches it, or pass strict=False to load anyway.")
+    print(f"WARNING: {msg}")
+
+
+def load_quantized_model(model_path: str,
+                         quant_args,
+                         torch_dtype,
+                         device: str = "auto",
+                         fold: bool = True,
+                         strict: bool = True):
     """
     Loads a pre-quantized model from a directory.
     Replaces `modeling.py` usage with dynamic `AutoModel` patching.
@@ -269,6 +301,7 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         torch_dtype: Data type for model parameters
         device: Target device (default: "auto")
         fold: Merge scales into the binary factors for faster inference (default: True)
+        strict: Raise if a parameter is not in the checkpoint instead of leaving it zero (default: True)
     """
     if not os.path.isdir(model_path):
         raise ValueError(f"Model path must be a directory: {model_path}")
@@ -323,10 +356,8 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
 
     # Load into model
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-    if missing:
-        print(f"WARNING: Missing keys: {missing[:10]}...")
     if unexpected:
-        print(f"WARNING: Unexpected keys: {unexpected[:10]}...")
+        print(f"WARNING: Unexpected keys ({len(unexpected)}): {unexpected}")
 
     print("INFO: Tying model weights...")
     try:
@@ -344,6 +375,8 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
             w = model.lm_head.weight
             model.lm_head.weight = nn.Parameter(torch.empty(w.shape, device="cpu", dtype=torch_dtype))
             model.lm_head.weight.data.zero_()
+
+    _check_missing_keys(model, missing, strict)
 
     del state_dict
     gc.collect()
@@ -378,7 +411,11 @@ def load_quantized_model(model_path: str, quant_args, torch_dtype, device: str =
         # Handle Parameters
         for param_name, param in list(module.named_parameters(recurse=False)):
             if param.device.type == 'meta':
-                # print(f"WARN: Materializing meta parameter '{name}.{param_name}' with zeros.")
+                full_name = f"{name}.{param_name}" if name else param_name
+                if strict:
+                    raise RuntimeError(f"Parameter '{full_name}' was never loaded (still on meta). "
+                                       f"Pass strict=False to zero-fill it instead.")
+                print(f"WARNING: Materializing meta parameter '{full_name}' with zeros.")
                 # Create new parameter on CPU and replace
                 new_param = nn.Parameter(torch.zeros_like(param, device="cpu", dtype=torch_dtype),
                                          requires_grad=param.requires_grad)
