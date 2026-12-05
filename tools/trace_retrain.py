@@ -39,6 +39,19 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def model_weights_digest(directory):
+    files = sorted(directory.glob("model*.safetensors"))
+    if not files:
+        files = sorted(directory.glob("pytorch_model*.bin"))
+    require(files, f"No model weight files in {directory}")
+    files += sorted(directory.glob("*.index.json"))
+    manifest = []
+    for path in files:
+        with path.open("rb") as stream:
+            manifest.append((path.name, hashlib.file_digest(stream, "sha256").hexdigest()))
+    return sha256(json.dumps(manifest).encode("utf-8"))
+
+
 def tensor_value(tensor):
     data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
     return {
@@ -313,6 +326,12 @@ def trace_training(main, transformers, deepspeed, accelerate, datasets, dist, op
         options.output_dir.mkdir(parents=True)
     dist.barrier()
 
+    weights_digest = [None]
+    if not options.cpu:
+        if rank == 0:
+            weights_digest[0] = model_weights_digest(options.model_dir)
+        dist.broadcast_object_list(weights_digest, src=0)
+
     args = training_args(main, options, student_config)
     main.set_seed(args.seed)
     tokenizer = main.load_tokenizer(args.model_id)
@@ -332,6 +351,8 @@ def trace_training(main, transformers, deepspeed, accelerate, datasets, dist, op
         torch=torch.__version__, deepspeed=deepspeed.__version__, accelerate=accelerate.__version__,
         datasets=datasets.__version__, seed=args.seed, num_train_epochs=args.num_train_epochs, learning_rate=args.lr,
     )
+    if not options.cpu:
+        settings["model_weights_sha256"] = weights_digest[0]
     student_attention = student.model.layers[options.layer].self_attn
     teacher_attention = teacher.module.model.layers[options.layer].self_attn
     with ExitStack() as patches:
