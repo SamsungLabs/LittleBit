@@ -32,6 +32,10 @@ from .utils.quant_util import load_quantized_model, apply_littlebit_patch
 from .modules import LittleBitLinear
 
 
+# Keyword arguments from_pretrained forwards to snapshot_download.
+_HUB_DOWNLOAD_KWARGS = {"cache_dir", "token"}
+
+
 @dataclass
 class LittleBitConfig:
     """Quantization configuration for LittleBit models."""
@@ -43,6 +47,7 @@ class LittleBitConfig:
     min_split_dim: int = 8
     use_itq: bool = False
     itq_n_iter: int = 50
+    quant_mod: str = "LittleBitLinear"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -185,16 +190,26 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         torch_dtype: torch.dtype = torch.bfloat16,
         device: str = "auto",
         fold: bool = True,
+        strict: bool = True,
         **kwargs,
     ) -> "LittleBitModel":
         """
         Load model from local path or HuggingFace Hub.
+
+        kwargs may be LittleBitConfig fields (they override the saved config) or Hub download
+        arguments (cache_dir, token). Anything else raises TypeError instead of being ignored.
+        With strict=True (default), a checkpoint that lacks a parameter raises instead of loading as zeros.
         """
         # 1. Separate quantization-related parameters from kwargs
         # (to prevent conflicts with HuggingFace Hub download logic)
         littlebit_kwargs = {k: v for k, v in kwargs.items() if k in LittleBitConfig.__dataclass_fields__}
         for k in list(littlebit_kwargs.keys()):
             kwargs.pop(k)
+        unknown = sorted(set(kwargs) - _HUB_DOWNLOAD_KWARGS)
+        if unknown:
+            raise TypeError(f"from_pretrained() got unexpected keyword argument(s) {unknown}. "
+                            f"Expected LittleBitConfig fields {sorted(LittleBitConfig.__dataclass_fields__)} "
+                            f"or Hub arguments {sorted(_HUB_DOWNLOAD_KWARGS)}.")
 
         # Download from Hub if this looks like a Hub model ID
         local_path = pretrained_model_name_or_path
@@ -212,26 +227,22 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
 
         # 2. First, attempt to load littlebit_config.json (for newer models)
         quant_config_path = Path(local_path) / "littlebit_config.json"
+        config_dict = {}
         if quant_config_path.exists():
             with open(quant_config_path) as f:
                 config_dict = json.load(f)
-            config = LittleBitConfig.from_dict(config_dict)
-        else:
-            config = LittleBitConfig()
+        config = LittleBitConfig.from_dict(config_dict)
 
         # 3. Attempt to load from config.json (Fallback for older models)
         model_config_path = Path(local_path) / "config.json"
         if model_config_path.exists():
             with open(model_config_path) as f:
                 model_config = json.load(f)
-            for key in [
-                    "quant_func", "eff_bit", "split_dim", "residual", "quant_mod", "num_expert", "kv_factor", "use_itq",
-                    "itq_n_iter"
-            ]:
-                # Apply fallback if the key exists in model_config and hasn't been explicitly set in config
-                if key in model_config and (not hasattr(config, key)
-                                            or getattr(config, key) == getattr(LittleBitConfig(), key)):
+            for key in LittleBitConfig.__dataclass_fields__:
+                if key in model_config and key not in config_dict:
                     setattr(config, key, model_config[key])
+            if "num_expert" in model_config:
+                config.num_expert = model_config["num_expert"]
 
         # 4. Final overwrite with kwargs provided directly by the user (highest priority)
         for k, v in littlebit_kwargs.items():
@@ -258,6 +269,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             torch_dtype=torch_dtype,
             device=device,
             fold=fold,
+            strict=strict,
         )
 
         # Load base model info (Optional)
