@@ -234,6 +234,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         device: str = "auto",
         fold: bool = True,
         strict: bool = True,
+        trust_remote_code: bool = False,
         **kwargs,
     ) -> "LittleBitModel":
         """
@@ -242,6 +243,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         kwargs may be LittleBitConfig fields (they override the saved config) or Hub download
         arguments (cache_dir, token). Anything else raises TypeError instead of being ignored.
         With strict=True (default), a checkpoint that lacks a parameter raises instead of loading as zeros.
+        trust_remote_code=False (default) refuses custom model code referenced by the checkpoint's config.json;
+        the supported architectures are built into transformers and do not need it.
         """
         # 1. Separate quantization-related parameters from kwargs
         # (to prevent conflicts with HuggingFace Hub download logic)
@@ -313,6 +316,7 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             device=device,
             fold=fold,
             strict=strict,
+            trust_remote_code=trust_remote_code,
         )
 
         # Load base model info (Optional)
