@@ -179,22 +179,6 @@ def setup_trainer(model, teacher_model, tokenizer, datasets, training_args, args
     return trainer
 
 
-def save_artifacts(trainer, model, tokenizer, save_dir, args):
-    try:
-        model.eval()
-        model.config.use_cache = True
-        for param in model.parameters():
-            param.data = param.data.to(torch.bfloat16)
-        trainer.save_model(output_dir=save_dir)
-        logger.info(f"Model saved to {save_dir}")
-
-        tokenizer.save_pretrained(save_dir)
-        logger.info(f"Model and tokenizer saved to {save_dir}")
-
-    except Exception as save_err:
-        logger.error(f"Failed during final save/log: {save_err}", exc_info=True)
-
-
 def main():
     args = get_args()
     set_seed(args.seed)
@@ -225,7 +209,15 @@ def main():
     save_artifacts(trainer, model, tokenizer, save_dir, args)
 
 
+def _is_main_process(trainer) -> bool:
+    """Global rank 0. args.local_rank is -1 under torchrun / accelerate launch, which only set env vars."""
+    if hasattr(trainer, "is_world_process_zero"):
+        return trainer.is_world_process_zero()
+    return int(os.environ.get("RANK", "0")) == 0
+
+
 def save_artifacts(trainer, model, tokenizer, save_dir, args):
+    is_main = _is_main_process(trainer)
     try:
         logger.info("Starting artifact saving process (Grouped Chunk Strategy)...")
 
@@ -253,7 +245,7 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
                         logger.info(f"Gathering layers {i} to {end_idx-1}...")
 
                         with deepspeed.zero.GatheredParameters(layer_group.parameters(), modifier_rank=0):
-                            if args.local_rank == 0 or args.local_rank == -1:
+                            if is_main:
                                 for idx, layer in enumerate(layer_group):
                                     layer_global_idx = i + idx
                                     layer_state_dict = layer.state_dict()
@@ -263,7 +255,7 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
                 else:
                     logger.info(f"Processing module: {name}")
                     with deepspeed.zero.GatheredParameters(module.parameters(), modifier_rank=0):
-                        if args.local_rank == 0 or args.local_rank == -1:
+                        if is_main:
                             module_state_dict = module.state_dict()
                             for k, v in module_state_dict.items():
                                 final_cpu_state_dict[f"{name}.{k}"] = v.cpu()
@@ -271,14 +263,14 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
             remaining_params = [p for n, p in unwrapped_model.named_parameters() if '.' not in n]
             if remaining_params:
                 with deepspeed.zero.GatheredParameters(remaining_params, modifier_rank=0):
-                    if args.local_rank == 0 or args.local_rank == -1:
+                    if is_main:
                         for n, p in unwrapped_model.named_parameters():
                             if '.' not in n:
                                 final_cpu_state_dict[n] = p.cpu()
         else:
             final_cpu_state_dict = {k: v.cpu() for k, v in unwrapped_model.state_dict().items()}
 
-        if args.local_rank == 0 or args.local_rank == -1:
+        if is_main:
             logger.info("Saving to disk...")
 
             # Automatically save quantization parameters in config
@@ -317,7 +309,9 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
             gc.collect()
 
     except Exception as save_err:
+        # Re-raise so a run whose weights were not written exits non-zero instead of reporting success.
         logger.error(f"Failed during final save/log: {save_err}", exc_info=True)
+        raise
 
 
 if __name__ == "__main__":
