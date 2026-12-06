@@ -172,6 +172,14 @@ def apply_littlebit_patch(model: nn.Module, args, do_train: bool = False):
 
 
 # ===== Section 3: Model Loading & State Dict Processing =====
+def _unsafe_bin_error(bin_path: str, err: Exception) -> RuntimeError:
+    return RuntimeError(
+        f"Could not load {bin_path} with torch.load(weights_only=True): {err}. The file holds objects other than "
+        "tensors, and loading it fully would run code from the file. If you trust its source, load it yourself "
+        "with torch.load(..., weights_only=False) and save the tensors with safetensors.torch.save_file as "
+        "model.safetensors in the same directory.")
+
+
 def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
     """
     Loads state_dict, handling safetensors (single or sharded) and unpacking binary weights.
@@ -206,11 +214,18 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
             if "mmap" in sig.parameters: kwargs["mmap"] = True
             if "weights_only" in sig.parameters: kwargs["weights_only"] = True
 
+            # Never fall back to weights_only=False: unpickling arbitrary objects runs code from the file,
+            # and the file may come from a downloaded Hub repository (issue #42). The only retry drops mmap,
+            # which old non-zip checkpoints do not support.
             try:
                 state_dict = torch.load(bin_path, **kwargs)
-            except Exception:
-                kwargs["weights_only"] = False
-                state_dict = torch.load(bin_path, **kwargs)
+            except Exception as first_err:
+                if not kwargs.pop("mmap", False):
+                    raise _unsafe_bin_error(bin_path, first_err) from first_err
+                try:
+                    state_dict = torch.load(bin_path, **kwargs)
+                except Exception as err:
+                    raise _unsafe_bin_error(bin_path, err) from err
         else:
             raise FileNotFoundError(f"No model weights found in {model_path}")
 
