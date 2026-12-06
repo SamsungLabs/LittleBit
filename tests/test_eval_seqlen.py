@@ -18,7 +18,7 @@ def _run_cli(monkeypatch, model, tokenizer, *args):
     evaluator = SimpleNamespace(simple_evaluate=harness)
     monkeypatch.setitem(sys.modules, "lm_eval", SimpleNamespace(evaluator=evaluator))
     monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: model)
-    monkeypatch.setattr(datautils, "load_tokenizer", lambda _: tokenizer)
+    monkeypatch.setattr(datautils, "load_tokenizer", lambda _, **kw: tokenizer)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(sys, "argv", ["eval.py", "--fp_eval", "true", "--zeroshot_task", "boolq", *args])
     runpy.run_path(str(Path(__file__).resolve().parents[1] / "eval.py"), run_name="__main__")
