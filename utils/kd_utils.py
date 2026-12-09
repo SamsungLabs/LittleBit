@@ -5,7 +5,12 @@ from transformers import Trainer
 
 class KDTrainer(Trainer):
     def __init__(self, teacher_model, l2l_loss_scale, *args, **kwargs):
+        # Running sums of the two loss terms since the last log, reported on the logging_steps schedule.
+        self._kd_log_sums = None
+        self._kd_log_count = 0
         super(KDTrainer, self).__init__(*args, **kwargs)
+        # compute_loss ignores num_items_in_batch, so let Trainer normalize the loss by gradient_accumulation_steps.
+        self.model_accepts_loss_kwargs = False
 
         self.teacher_model = teacher_model
         # self.teacher_model = self.teacher_model.eval()
@@ -24,6 +29,9 @@ class KDTrainer(Trainer):
 
     # Implement KD functions
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        # Neither model needs labels: the KD loss uses only logits and hidden states. With labels present,
+        # transformers would compute an unused cross-entropy loss and copy the (B, T, vocab) logits to fp32.
+        inputs = {k: v for k, v in inputs.items() if k != "labels"}
         inputs["output_hidden_states"] = True
 
         # Teacher Model Inference (KD)
@@ -53,9 +61,18 @@ class KDTrainer(Trainer):
 
         loss = kd_loss + l2l_loss
 
-        self.log({
-            "l2l_loss": l2l_loss.item(),
-            "kd_loss": kd_loss.item(),
-        })
+        if model.training:
+            terms = torch.stack([kd_loss.detach().float(), torch.as_tensor(l2l_loss, device=kd_loss.device).detach().float()])
+            self._kd_log_sums = terms if self._kd_log_sums is None else self._kd_log_sums + terms
+            self._kd_log_count += 1
 
         return (loss, outputs) if return_outputs else loss
+
+    def log(self, logs, *args, **kwargs):
+        # Add the mean loss terms to the training log the Trainer writes every logging_steps, instead of
+        # calling .item() and the logging callbacks on every micro-batch.
+        if "loss" in logs and self._kd_log_count:
+            kd_loss, l2l_loss = (self._kd_log_sums / self._kd_log_count).tolist()
+            logs = {**logs, "kd_loss": round(kd_loss, 4), "l2l_loss": round(l2l_loss, 4)}
+            self._kd_log_sums, self._kd_log_count = None, 0
+        super().log(logs, *args, **kwargs)
