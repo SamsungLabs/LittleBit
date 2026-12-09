@@ -213,7 +213,7 @@ def _is_main_process(trainer) -> bool:
     """Global rank 0. args.local_rank is -1 under torchrun / accelerate launch, which only set env vars."""
     if hasattr(trainer, "is_world_process_zero"):
         return trainer.is_world_process_zero()
-    return int(os.environ.get("RANK", "0")) == 0
+    return int(os.environ.get("RANK") or "0") == 0
 
 
 def save_artifacts(trainer, model, tokenizer, save_dir, args):
@@ -267,7 +267,7 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
                         for n, p in unwrapped_model.named_parameters():
                             if '.' not in n:
                                 final_cpu_state_dict[n] = p.cpu()
-        else:
+        elif is_main:
             final_cpu_state_dict = {k: v.cpu() for k, v in unwrapped_model.state_dict().items()}
 
         if is_main:

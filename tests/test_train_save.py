@@ -1,12 +1,13 @@
 """Regression tests for main.save_artifacts (issue #39). Run with `python -m pytest tests`.
 
-They run offline on CPU with a tiny random Llama and the non-DeepSpeed save path. main.py imports deepspeed
-(and wandb through the trainer setup); when they are not installed, stub modules stand in only while main.py
-is imported.
+They run offline on CPU with a tiny random Llama. main.py imports deepspeed; when it is not installed, a stub
+module stands in only while main.py is imported.
 """
 import argparse
+import contextlib
 import importlib
 import importlib.machinery
+import importlib.util
 import json
 import sys
 import types
@@ -24,12 +25,11 @@ from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
 
 def _import_main():
     stubbed = []
-    for name in ("deepspeed", "wandb"):
-        if importlib.util.find_spec(name) is None:
-            stub = types.ModuleType(name)
-            stub.__spec__ = importlib.machinery.ModuleSpec(name, None)
-            sys.modules[name] = stub
-            stubbed.append(name)
+    if importlib.util.find_spec("deepspeed") is None:
+        stub = types.ModuleType("deepspeed")
+        stub.__spec__ = importlib.machinery.ModuleSpec("deepspeed", None)
+        sys.modules["deepspeed"] = stub
+        stubbed.append("deepspeed")
     try:
         return importlib.import_module("main")
     finally:
@@ -89,12 +89,42 @@ def test_save_failure_reaches_the_caller(tmp_path):
 
 def test_only_the_global_main_process_writes(tmp_path):
     # args.local_rank stays -1, as under torchrun / accelerate launch.
-    main.save_artifacts(_Trainer(False), _trained_model(), _Tokenizer(), str(tmp_path), _args())
+    model = _trained_model()
+    model.state_dict = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("non-main rank should not copy weights"))
+
+    main.save_artifacts(_Trainer(False), model, _Tokenizer(), str(tmp_path), _args())
 
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("rank, expected", [(None, True), ("0", True), ("1", False)])
+@pytest.mark.parametrize("is_main", [False, True])
+def test_deepspeed_save_gathers_on_all_ranks_and_writes_only_on_main(tmp_path, monkeypatch, is_main):
+    gathered = []
+
+    @contextlib.contextmanager
+    def fake_gathered(params, modifier_rank=None):
+        gathered.append((len(list(params)), modifier_rank))
+        yield
+
+    monkeypatch.setattr(main.deepspeed, "zero", types.SimpleNamespace(GatheredParameters=fake_gathered), raising=False)
+    model = _trained_model()
+    if not is_main:
+        for _, child in model.named_children():
+            child.state_dict = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("non-main rank copied weights"))
+
+    args = _args()
+    args.ds_config_path = "configs/zero3.json"
+    main.save_artifacts(_Trainer(is_main), model, _Tokenizer(), str(tmp_path), args)
+
+    assert gathered and all(rank == 0 for _, rank in gathered)
+    if is_main:
+        assert json.loads((tmp_path / "littlebit_config.json").read_text())["eff_bit"] == 1.0
+        LittleBitModel.from_pretrained(str(tmp_path), torch_dtype=torch.float32, device="cpu")
+    else:
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("rank, expected", [(None, True), ("", True), ("0", True), ("1", False)])
 def test_main_process_without_a_trainer_uses_rank(monkeypatch, rank, expected):
     if rank is None:
         monkeypatch.delenv("RANK", raising=False)
