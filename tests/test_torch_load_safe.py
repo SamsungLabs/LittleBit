@@ -2,6 +2,7 @@
 
 The "payload" here only appends to a list; it stands in for any callable a pickle can reference.
 """
+import functools
 import sys
 from pathlib import Path
 
@@ -42,11 +43,64 @@ def test_legacy_non_zip_bin_loads_without_mmap(tmp_path):
     assert torch.equal(state_dict["w"], torch.arange(4.0))
 
 
-def test_bin_with_arbitrary_objects_is_refused_without_running_them(tmp_path):
+def test_bin_with_arbitrary_objects_is_refused_without_running_them(tmp_path, monkeypatch):
     CALLS.clear()
     torch.save({"w": torch.ones(1), "extra": _Payload()}, tmp_path / "pytorch_model.bin")
+    load_kwargs = []
+    real_load = torch.load
+
+    @functools.wraps(real_load)
+    def counting_load(*args, **kwargs):
+        load_kwargs.append(dict(kwargs))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", counting_load)
 
     with pytest.raises(RuntimeError, match="weights_only=True"):
         _load_and_process_state_dict(str(tmp_path), torch.float32)
 
     assert CALLS == []
+    assert len(load_kwargs) == 1
+    assert load_kwargs[0].get("weights_only") is True
+
+
+def test_wrapped_torch_load_still_receives_weights_only_true(tmp_path, monkeypatch):
+    torch.save({"w": torch.ones(1)}, tmp_path / "pytorch_model.bin")
+    seen = []
+    real_load = torch.load
+
+    def wrapped_load(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", wrapped_load)
+
+    _load_and_process_state_dict(str(tmp_path), torch.float32)
+
+    assert seen and seen[0].get("weights_only") is True
+
+
+def test_legacy_non_zip_bin_with_arbitrary_objects_is_refused(tmp_path):
+    CALLS.clear()
+    torch.save({"w": torch.ones(1), "extra": _Payload()}, tmp_path / "pytorch_model.bin",
+               _use_new_zipfile_serialization=False)
+
+    with pytest.raises(RuntimeError, match="weights_only=True"):
+        _load_and_process_state_dict(str(tmp_path), torch.float32)
+
+    assert CALLS == []
+
+
+def test_corrupted_bin_preserves_original_error(tmp_path):
+    (tmp_path / "pytorch_model.bin").write_bytes(b"PK\x03\x04truncated")
+
+    with pytest.raises(RuntimeError) as err:
+        _load_and_process_state_dict(str(tmp_path), torch.float32)
+
+    assert "objects other than tensors" not in str(err.value)
+    assert "weights_only=False" not in str(err.value)
+
+    (tmp_path / "pytorch_model.bin").write_bytes(b"")
+
+    with pytest.raises(EOFError):
+        _load_and_process_state_dict(str(tmp_path), torch.float32)

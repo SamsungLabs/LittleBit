@@ -2,8 +2,8 @@ import importlib
 import os
 import gc
 import json
+import pickle
 import re
-import gc
 from collections import ChainMap, defaultdict
 from functools import partial
 from typing import Dict, List, Optional, Tuple
@@ -176,8 +176,8 @@ def _unsafe_bin_error(bin_path: str, err: Exception) -> RuntimeError:
     return RuntimeError(
         f"Could not load {bin_path} with torch.load(weights_only=True): {err}. The file holds objects other than "
         "tensors, and loading it fully would run code from the file. If you trust its source, load it yourself "
-        "with torch.load(..., weights_only=False) and save the tensors with safetensors.torch.save_file as "
-        "model.safetensors in the same directory.")
+        "with torch.load(..., weights_only=False) and save the tensors as model.safetensors in the same "
+        "directory (with safetensors.torch.save_file, cloning any tied weights if needed).")
 
 
 def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
@@ -210,21 +210,24 @@ def _load_and_process_state_dict(model_path: str, torch_dtype: torch.dtype):
         if os.path.exists(bin_path):
             import inspect
             sig = inspect.signature(torch.load)
-            kwargs = {"map_location": "cpu"}
+            kwargs = {"map_location": "cpu", "weights_only": True}
             if "mmap" in sig.parameters: kwargs["mmap"] = True
-            if "weights_only" in sig.parameters: kwargs["weights_only"] = True
 
             # Never fall back to weights_only=False: unpickling arbitrary objects runs code from the file,
-            # and the file may come from a downloaded Hub repository (issue #42). The only retry drops mmap,
-            # which old non-zip checkpoints do not support.
+            # and the file may come from a downloaded Hub repository (issue #42). Only retry without mmap
+            # when PyTorch rejects mmap on a legacy non-zip checkpoint.
             try:
                 state_dict = torch.load(bin_path, **kwargs)
-            except Exception as first_err:
-                if not kwargs.pop("mmap", False):
+            except pickle.UnpicklingError as err:
+                raise _unsafe_bin_error(bin_path, err) from err
+            except RuntimeError as first_err:
+                if "weights_only=True" in str(first_err):
                     raise _unsafe_bin_error(bin_path, first_err) from first_err
+                if not (kwargs.pop("mmap", False) and "mmap" in str(first_err)):
+                    raise
                 try:
                     state_dict = torch.load(bin_path, **kwargs)
-                except Exception as err:
+                except pickle.UnpicklingError as err:
                     raise _unsafe_bin_error(bin_path, err) from err
         else:
             raise FileNotFoundError(f"No model weights found in {model_path}")
