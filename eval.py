@@ -138,7 +138,7 @@ def main(args):
     if args.fp_eval:
         print(f"INFO: Loading original FP model '{args.model_id}' for baseline evaluation.")
         model = AutoModelForCausalLM.from_pretrained(args.model_id, low_cpu_mem_usage=True, torch_dtype=torch_dtype,
-                                                     trust_remote_code=True)
+                                                     trust_remote_code=args.trust_remote_code)
         print("FP model loaded.")
 
     # =========================================================================
@@ -161,14 +161,15 @@ def main(args):
 
         # LittleBitModel.from_pretrained reads config files by default,
         # but will prioritize the explicit `quant_kwargs` if provided.
-        model = LittleBitModel.from_pretrained(args.model_id, torch_dtype=torch_dtype, device="auto", **quant_kwargs)
+        model = LittleBitModel.from_pretrained(args.model_id, torch_dtype=torch_dtype, device="auto",
+                                               trust_remote_code=args.trust_remote_code, **quant_kwargs)
         print("LittleBit model loaded successfully.")
 
     if model is None:
         raise RuntimeError("Model could not be loaded based on the provided arguments.")
 
     # --- Tokenizer Setup ---
-    tokenizer = load_tokenizer(args.model_id)
+    tokenizer = load_tokenizer(args.model_id, trust_remote_code=args.trust_remote_code)
 
     # --- Accelerator / Device Setup ---
     if args.use_accelerator:
@@ -210,6 +211,8 @@ if __name__ == "__main__":
 
     parser.add_argument("--model_id", type=str, default="meta-llama/Llama-2-7b-hf")
     parser.add_argument("--fp_eval", type=str2bool, default=False)
+    parser.add_argument("--trust_remote_code", type=str2bool, default=False,
+                        help="Run custom code from the model repository (only for models that need it and you trust)")
 
     # Note: Default values are set to None.
     # This allows `LittleBitModel` to load parameters from config files natively,

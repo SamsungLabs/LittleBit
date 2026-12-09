@@ -82,6 +82,8 @@ def get_args():
     parser.add_argument("--min_split_dim", type=int, default=8)
 
     parser.add_argument("--use_itq", type=str2bool, default=False)
+    parser.add_argument("--trust_remote_code", type=str2bool, default=False,
+                        help="Run custom code from the model repository (only for models that need it and you trust)")
     parser.add_argument("--itq_n_iter", type=int, default=50)
 
     args = parser.parse_args()
@@ -127,7 +129,7 @@ def load_student_model(args, device_map, torch_dtype):
         torch_dtype=torch_dtype,
         device_map="cpu",
         low_cpu_mem_usage=True,
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
     )
     model.config.use_cache = False
     prepare_model_for_training(model)
@@ -151,6 +153,7 @@ def load_teacher_model(args, num_gpus, torch_dtype, config_path="configs/zero3_i
     teacher_model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
         torch_dtype=torch_dtype,
+        trust_remote_code=args.trust_remote_code,
     )
     teacher_model.eval()
     for param in teacher_model.parameters():
@@ -188,7 +191,7 @@ def main():
     num_gpus, device_map = get_device_config()
 
     logger.info("Loading tokenizer...")
-    tokenizer = load_tokenizer(args.model_id)
+    tokenizer = load_tokenizer(args.model_id, trust_remote_code=args.trust_remote_code)
 
     logger.info(f"Preparing training data ({args.dataset})...")
     datasets = prepare_dataset(args, tokenizer)

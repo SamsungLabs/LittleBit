@@ -355,7 +355,8 @@ def load_quantized_model(model_path: str,
                          torch_dtype,
                          device: str = "auto",
                          fold: bool = True,
-                         strict: bool = True) -> PreTrainedModel:
+                         strict: bool = True,
+                         trust_remote_code: bool = False) -> PreTrainedModel:
     """
     Loads a pre-quantized model from a directory.
     Replaces `modeling.py` usage with dynamic `AutoModel` patching.
@@ -367,12 +368,14 @@ def load_quantized_model(model_path: str,
         device: Target device (default: "auto")
         fold: Merge scales into the binary factors for faster inference (default: True)
         strict: Raise if a parameter is not in the checkpoint instead of leaving it zero (default: True)
+        trust_remote_code: Allow custom model code referenced by config.json (default: False). Leave it off
+            unless the architecture needs it and you trust the checkpoint's source.
     """
     if not os.path.isdir(model_path):
         raise ValueError(f"Model path must be a directory: {model_path}")
 
     print(f"INFO: Loading configuration from '{model_path}'...")
-    config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
 
     # Automatically add quantization parameters to config
     quant_params = {
@@ -395,7 +398,7 @@ def load_quantized_model(model_path: str,
     # 1. Create Skeleton Model on Meta Device
     print(f"INFO: Initializing structure for {config.model_type} on meta...")
     with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
 
     model.to_empty(device="cpu")
 

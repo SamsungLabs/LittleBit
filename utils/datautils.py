@@ -56,8 +56,9 @@ def set_seed(seed):
 def prepare_dataset(args, tokenizer):
     try:
         if tokenizer.is_fast:
-            hash_tokenizer = AutoTokenizer.from_pretrained(tokenizer.name_or_path, use_fast=False,
-                                                           trust_remote_code=True)
+            hash_tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer.name_or_path, use_fast=False,
+                trust_remote_code=getattr(args, "trust_remote_code", False))
             text = hash_tokenizer.__repr__()
         else:
             text = tokenizer.__repr__()
@@ -88,13 +89,16 @@ def prepare_dataset(args, tokenizer):
     return datasets
 
 
-def load_tokenizer(model_id):
+def load_tokenizer(model_id, trust_remote_code=False):
+    # trust_remote_code runs Python code from the model repository; the supported model families do not need it.
     try:
         print(f"Loading Fast Tokenizer for {model_id}...")
-        tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True, trust_remote_code=True)
-    except (OSError, TypeError, ValueError):
+        tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True, trust_remote_code=trust_remote_code)
+    except (OSError, TypeError, ValueError) as err:
+        if not trust_remote_code and "trust_remote_code" in str(err):
+            raise
         print(f"Fast Tokenizer not found. Falling back to Slow Tokenizer for {model_id}...")
-        tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False, trust_remote_code=trust_remote_code)
 
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
