@@ -9,6 +9,8 @@ class KDTrainer(Trainer):
         self._kd_log_sums = None
         self._kd_log_count = 0
         super(KDTrainer, self).__init__(*args, **kwargs)
+        # compute_loss ignores num_items_in_batch, so let Trainer normalize the loss by gradient_accumulation_steps.
+        self.model_accepts_loss_kwargs = False
 
         self.teacher_model = teacher_model
         # self.teacher_model = self.teacher_model.eval()

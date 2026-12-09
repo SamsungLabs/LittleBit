@@ -6,6 +6,7 @@ import math
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 from transformers import (LlamaConfig, LlamaForCausalLM, TrainerCallback, TrainingArguments,
                           default_data_collator)
@@ -50,6 +51,15 @@ def test_kd_step_skips_labels_and_logs_on_logging_steps(tmp_path):
                              save_strategy="no", disable_tqdm=True)
     trainer = KDTrainer(teacher_model=teacher, l2l_loss_scale=10.0, model=student, args=args, train_dataset=dataset,
                         data_collator=default_data_collator, callbacks=[recorder])
+    kd_terms = []
+    orig_ce_loss = trainer.ce_loss
+
+    def record_ce_loss(student_logits, teacher_logits):
+        val = orig_ce_loss(student_logits, teacher_logits)
+        kd_terms.append(val.detach().float().item())
+        return val
+
+    trainer.ce_loss = record_ce_loss
 
     trainer.train()
 
@@ -57,6 +67,9 @@ def test_kd_step_skips_labels_and_logs_on_logging_steps(tmp_path):
     assert all("labels" not in kwargs for kwargs in teacher_kwargs + student_kwargs)
     kd_logs = [log for log in recorder.logs if "kd_loss" in log]
     assert [log["global_step"] for log in kd_logs] == [2, 4]
-    for log in kd_logs:
+    expected_kd_means = [sum(kd_terms[:4]) / 4, sum(kd_terms[4:]) / 4]
+    for log, expected_kd in zip(kd_logs, expected_kd_means):
         assert "loss" in log
         assert math.isfinite(log["kd_loss"]) and math.isfinite(log["l2l_loss"]) and log["l2l_loss"] > 0
+        assert log["kd_loss"] == pytest.approx(expected_kd, abs=1e-4)
+        assert log["loss"] == pytest.approx(log["kd_loss"] + log["l2l_loss"], abs=1e-3)
