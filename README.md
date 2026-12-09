@@ -45,24 +45,22 @@ LittleBit supports these model families:
 
 ## Install dependencies
 
-Create a Python 3.12 environment and install the dependencies in the order below so the CUDA wheel for PyTorch is not overwritten.
+Create a Python 3.12 environment. Install the CUDA toolkit, then install PyTorch before the remaining packages in `requirements.txt`.
 
 ```bash
 conda create -n littlebit python=3.12
 conda activate littlebit
 
-# Install CUDA toolkit. Adjust the CUDA version if needed.
-conda install nvidia/label/cuda-12.4.1::cuda-toolkit -c nvidia/label/cuda-12.4.1
+# Install the CUDA toolkit for your PyTorch CUDA build. Adjust the CUDA version if needed.
+conda install nvidia/label/cuda-12.8.1::cuda-toolkit -c nvidia/label/cuda-12.8.1
 
-# Install base requirements first, then install the matching CUDA PyTorch build and training packages.
+# Install CUDA PyTorch first, then install the remaining dependencies.
+pip install torch==2.8.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
-pip install torch==2.8.0+cu124 torchvision==0.23.0+cu124 torchaudio==2.8.0+cu124 \
-	--index-url https://download.pytorch.org/whl/cu124
-pip install "transformers==4.51.*" deepspeed wandb
 ```
 
 > [!IMPORTANT]
-> Pin `transformers` to `4.51.*` to reproduce the paper results and keep Phi attention patching compatible.
+> Keep `transformers` pinned to `4.51.*`. `main.py`, Phi attention patching, and paper reproduction require `4.51.*`.
 
 ---
 
@@ -97,6 +95,7 @@ Adjust the command for common setups:
 - To train on a single GPU, set `--num_gpus=1` and omit `--ds_config_path`.
 - To target a sub-1-bit budget such as 0.1 bits per weight, set `--eff_bit 0.1`.
 - To log locally without Weights & Biases, set `--report tensorboard`.
+- To load a model repository that requires custom code, pass `--trust_remote_code True`.
 
 ## Evaluate a checkpoint
 
@@ -110,10 +109,22 @@ CUDA_VISIBLE_DEVICES=0 python eval.py \
 	--zeroshot_task boolq,piqa,hellaswag,winogrande,arc_easy,arc_challenge,openbookqa
 ```
 
-Adjust `eval.py` for baseline or older checkpoints:
+Adjust `eval.py` for other setups:
 
 - To evaluate an unquantized Hugging Face model as a baseline, pass `--fp_eval True` and set `--model_id` to the base model repository.
 - When an older checkpoint lacks `littlebit_config.json` and quantization entries in `config.json`, pass `--quant_func`, `--eff_bit`, `--residual`, and `--kv_factor` explicitly.
+- To evaluate a model repository that requires custom code, pass `--trust_remote_code True`.
+
+## Load or share a checkpoint
+
+`transformers` does not register LittleBit's quantized layers, so load saved checkpoints with `LittleBitModel` instead of `AutoModelForCausalLM`. Pass `trust_remote_code=True` only for checkpoints that require custom model code.
+
+```python
+from quantization.hub import LittleBitModel
+
+model = LittleBitModel.from_pretrained("./outputs/Llama-2-7b-LittleBit")
+model.push_to_hub("username/Llama-2-7b-LittleBit")
+```
 
 ---
 
