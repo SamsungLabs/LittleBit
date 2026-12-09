@@ -192,7 +192,7 @@ def test_push_to_hub_uploads_the_prepared_directory(tmp_path, remote, revision_o
                                **{revision_option: "release"})
 
     assert result.commit_url == "https://huggingface.co/user/littlebit-tiny/commit/fake"
-    assert str(result) == "https://huggingface.co/user/littlebit-tiny/tree/refs%2Fpr%2F1/export"
+    assert result.pr_revision == "refs/pr/1"
     assert result.commit_message == "test push"
     assert commits.call_count == 1
     assert info.call_args.kwargs["revision"] == commits.call_args.kwargs["revision"] == "release"
@@ -239,7 +239,15 @@ def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"hello": 0})))
     tokenizer.chat_template = "{{ messages[0].content }}"
     tokenizer.save_pretrained(src)
-    assert not (src / "chat_template.jinja").exists()
+    raw_template = src / "chat_template.jinja"
+    if raw_template.exists():
+        # transformers 5.x writes chat_template.jinja by default; inline it to test inline-template replacement.
+        raw_template.unlink()
+        tok_config_path = src / "tokenizer_config.json"
+        tok_config = json.loads(tok_config_path.read_text(encoding="utf-8"))
+        tok_config["chat_template"] = tokenizer.chat_template
+        tok_config_path.write_text(json.dumps(tok_config), encoding="utf-8")
+    assert not raw_template.exists()
     model = _load(src, fold=True)
     for destination in [local, repo]:
         (destination / "chat_template.jinja").write_text("stale")
@@ -250,6 +258,7 @@ def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote)
     model.save_pretrained(local)
     model.push_to_hub("littlebit-tiny")
     for destination in [local, repo]:
+        assert not (destination / "chat_template.jinja").exists()
         saved = AutoTokenizer.from_pretrained(destination)
         assert saved.apply_chat_template([{"role": "user", "content": "hello"}], tokenize=False) == "hello"
         assert (destination / "custom.jinja").read_text() == "keep"

@@ -54,6 +54,11 @@ def set_seed(seed):
 
 
 def prepare_dataset(args, tokenizer):
+    dataset_dir = getattr(args, "dataset_dir", None)
+    if dataset_dir:
+        logger.info(f"Loading prepared dataset from disk at '{dataset_dir}'")
+        return load_from_disk(dataset_dir)
+
     try:
         if tokenizer.is_fast:
             hash_tokenizer = AutoTokenizer.from_pretrained(

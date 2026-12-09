@@ -22,6 +22,7 @@ from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
 
 QUANT_KEYS = ["quant_func", "eff_bit", "split_dim", "residual", "kv_factor", "min_split_dim", "quant_mod", "use_itq",
               "itq_n_iter"]
+_HAS_TORCHSCRIPT_CLONE = hasattr(LlamaForCausalLM, "_tie_or_clone_weights")
 
 
 def _save_checkpoint(save_dir, tie_word_embeddings=False, model_cls=LlamaForCausalLM, min_split_dim=8):
@@ -202,7 +203,10 @@ def test_torchscript_loads_embedding_only_checkpoint(tmp_path, model_cls):
     loaded = _load(tmp_path)
     source = loaded.model.get_input_embeddings().weight
     clone = loaded.model.get_output_embeddings().weight
-    assert source.data_ptr() != clone.data_ptr()
+    if _HAS_TORCHSCRIPT_CLONE:
+        assert source.data_ptr() != clone.data_ptr()
+    else:
+        assert clone is source
     assert torch.equal(clone, state["model.embed_tokens.weight"])
     with torch.no_grad():
         torch.testing.assert_close(loaded(tokens)[0], reference(tokens)[0])
@@ -211,8 +215,11 @@ def test_torchscript_loads_embedding_only_checkpoint(tmp_path, model_cls):
 @pytest.mark.parametrize("clone_detached_embedding", [False, True])
 def test_registered_delegating_model_loads_torchscript_clone(tmp_path, clone_detached_embedding):
     class DelegatingLlama(LlamaForCausalLM):
-        def tie_weights(self):
-            return super().tie_weights()
+        def tie_weights(self, *args, **kwargs):
+            res = super().tie_weights(*args, **kwargs)
+            if not _HAS_TORCHSCRIPT_CLONE:
+                self._tie_weights()
+            return res
 
         def _tie_weights(self):
             self.lm_head.out_features = self.config.vocab_size
@@ -225,11 +232,16 @@ def test_registered_delegating_model_loads_torchscript_clone(tmp_path, clone_det
     assert "lm_head.weight" not in state
     with patch.dict(AutoModelForCausalLM._model_mapping._extra_content):
         AutoModelForCausalLM.register(DelegatingLlama.config_class, DelegatingLlama, exist_ok=True)
+        # transformers 5.x ignores register() for built-in transformers.* config classes.
+        AutoModelForCausalLM._model_mapping._extra_content[DelegatingLlama.config_class] = DelegatingLlama
         model = _load(tmp_path).model
 
     assert isinstance(model, DelegatingLlama)
     head = model.get_output_embeddings().weight
-    assert head.data_ptr() != model.get_input_embeddings().weight.data_ptr()
+    if _HAS_TORCHSCRIPT_CLONE or clone_detached_embedding:
+        assert head.data_ptr() != model.get_input_embeddings().weight.data_ptr()
+    else:
+        assert head is model.get_input_embeddings().weight
     assert torch.equal(head, state["model.embed_tokens.weight"])
 
 
@@ -244,11 +256,19 @@ def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch,
 
     if fake_head is None:
         assert _load(tmp_path).model.get_output_embeddings().weight.count_nonzero() == 0
-    else:
+    elif _HAS_TORCHSCRIPT_CLONE:
         def unrelated_head(self, output, source):
             output.weight = torch.nn.Parameter(torch.full_like(source.weight, fake_head))
 
         monkeypatch.setattr(LlamaForCausalLM, "_tie_or_clone_weights", unrelated_head)
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            _load(tmp_path)
+    else:
+        def unrelated_head(self, *args, **kwargs):
+            source = self.get_input_embeddings().weight
+            self.get_output_embeddings().weight = torch.nn.Parameter(torch.full_like(source, fake_head))
+
+        monkeypatch.setattr(LlamaForCausalLM, "tie_weights", unrelated_head)
         with pytest.raises(RuntimeError, match="lm_head.weight"):
             _load(tmp_path)
 
@@ -258,10 +278,13 @@ def test_modified_torchscript_clone_is_not_a_tied_weight(tmp_path, monkeypatch):
     _update_config(tmp_path / "config.json", torchscript=True)
     tie_weights = LlamaForCausalLM.tie_weights
 
-    def zero_head(self):
-        tie_weights(self)
-        with torch.no_grad():
-            self.get_output_embeddings().weight.zero_()
+    def zero_head(self, *args, **kwargs):
+        tie_weights(self, *args, **kwargs)
+        if not _HAS_TORCHSCRIPT_CLONE:
+            self.get_output_embeddings().weight = torch.nn.Parameter(self.get_input_embeddings().weight.clone())
+        if not self.get_output_embeddings().weight.is_meta:
+            with torch.no_grad():
+                self.get_output_embeddings().weight.zero_()
 
     monkeypatch.setattr(LlamaForCausalLM, "tie_weights", zero_head)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
@@ -273,10 +296,19 @@ def test_later_tie_hook_cannot_replace_the_clone_with_an_equal_head(tmp_path, mo
     _update_config(tmp_path / "config.json", torchscript=True)
     independent = load_file(tmp_path / "model.safetensors")["model.embed_tokens.weight"]
 
-    def replace_head(self):
-        self.lm_head.weight = torch.nn.Parameter(independent)
+    if _HAS_TORCHSCRIPT_CLONE:
+        def replace_head(self):
+            self.lm_head.weight = torch.nn.Parameter(independent)
 
-    monkeypatch.setattr(LlamaForCausalLM, "_tie_weights", replace_head, raising=False)
+        monkeypatch.setattr(LlamaForCausalLM, "_tie_weights", replace_head, raising=False)
+    else:
+        def replace_head(self, *args, **kwargs):
+            if self.get_input_embeddings().weight.is_meta:
+                return
+            _ = self.get_input_embeddings().weight.clone()
+            self.lm_head.weight = torch.nn.Parameter(independent.clone())
+
+        monkeypatch.setattr(LlamaForCausalLM, "tie_weights", replace_head)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
 
@@ -284,7 +316,7 @@ def test_later_tie_hook_cannot_replace_the_clone_with_an_equal_head(tmp_path, mo
 def test_noop_torchscript_tie_does_not_supply_the_head(tmp_path, monkeypatch):
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
     _update_config(tmp_path / "config.json", torchscript=True)
-    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", lambda self: None)
+    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", lambda self, *args, **kwargs: None)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
 

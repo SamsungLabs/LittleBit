@@ -10,6 +10,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 from quantization.hub import LittleBitModel
 from utils.datautils import get_eval_loaders, load_tokenizer
+from utils.transformers_compat import from_pretrained_kwargs
 
 
 def str2bool(value):
@@ -137,8 +138,11 @@ def main(args):
     # =========================================================================
     if args.fp_eval:
         print(f"INFO: Loading original FP model '{args.model_id}' for baseline evaluation.")
-        model = AutoModelForCausalLM.from_pretrained(args.model_id, low_cpu_mem_usage=True, torch_dtype=torch_dtype,
-                                                     trust_remote_code=args.trust_remote_code)
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model_id,
+            low_cpu_mem_usage=True,
+            **from_pretrained_kwargs(torch_dtype, trust_remote_code=args.trust_remote_code),
+        )
         print("FP model loaded.")
 
     # =========================================================================

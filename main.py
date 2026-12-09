@@ -18,6 +18,7 @@ from quantization.utils import apply_littlebit_patch
 from utils.datautils import prepare_dataset, load_tokenizer
 from utils.kd_utils import KDTrainer
 from utils.misc import setup_logger
+from utils.transformers_compat import from_pretrained_kwargs, warmup_training_kwargs
 from utils.utils import prepare_model_for_training, print_trainable_parameters
 
 logger = setup_logger(__name__)
@@ -55,6 +56,7 @@ def get_args():
     parser.add_argument("--model_id", type=str, default="meta-llama/Llama-2-7b-hf")
     parser.add_argument("--data_root", type=str, default="./")
     parser.add_argument("--dataset", type=str, default="c4_wiki", choices=['c4', 'wikitext2', 'c4_wiki'])
+    parser.add_argument("--dataset_dir", type=str, default=None)
     parser.add_argument("--save_dir", type=str, default='outputs')
     parser.add_argument("--f_name", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42, help="Seed")
@@ -105,7 +107,6 @@ def get_training_arguments(args, save_dir):
     return TrainingArguments(
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
-        warmup_ratio=args.warmup_ratio,
         num_train_epochs=args.num_train_epochs,
         bf16=True,
         logging_steps=1,
@@ -120,16 +121,16 @@ def get_training_arguments(args, save_dir):
         deepspeed=args.ds_config_path,
         report_to=args.report,
         run_name=args.run_name,
+        **warmup_training_kwargs(args.warmup_ratio, TrainingArguments),
     )
 
 
 def load_student_model(args, device_map, torch_dtype):
     model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
-        torch_dtype=torch_dtype,
         device_map="cpu",
         low_cpu_mem_usage=True,
-        trust_remote_code=args.trust_remote_code,
+        **from_pretrained_kwargs(torch_dtype, trust_remote_code=args.trust_remote_code),
     )
     model.config.use_cache = False
     prepare_model_for_training(model)
@@ -152,8 +153,7 @@ def load_teacher_model(args, num_gpus, torch_dtype, config_path="configs/zero3_i
 
     teacher_model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
-        torch_dtype=torch_dtype,
-        trust_remote_code=args.trust_remote_code,
+        **from_pretrained_kwargs(torch_dtype, trust_remote_code=args.trust_remote_code),
     )
     teacher_model.eval()
     for param in teacher_model.parameters():

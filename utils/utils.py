@@ -1,3 +1,6 @@
+from utils.transformers_compat import enable_activation_checkpointing
+
+
 def print_trainable_parameters(model):
     """
     Prints the number of trainable parameters in the model.
@@ -29,5 +32,5 @@ def prepare_model_for_training(model, exclude=("lm_head", "embed")):
         model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
     # enable gradient checkpointing for memory efficiency
-    model.gradient_checkpointing_enable()
+    enable_activation_checkpointing(model)
     return model

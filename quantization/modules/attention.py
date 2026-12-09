@@ -23,32 +23,33 @@ from transformers.cache_utils import Cache
 from transformers.processing_utils import Unpack
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-from transformers.models.phi3.modeling_phi3 import eager_attention_forward, apply_rotary_pos_emb
+from transformers.models.phi3.modeling_phi3 import Phi3Attention, eager_attention_forward, apply_rotary_pos_emb
 
 
-class PhiQKVSplitAttention(nn.Module):
+class PhiQKVSplitAttention(Phi3Attention):
     def __quant_convert__(
         self,
         config,
         **kwargs,
     ):
         self.config = config
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
+        self._has_bias = self.qkv_proj.bias is not None
 
         self.q_proj = nn.Linear(
             config.hidden_size,
             config.num_attention_heads * self.head_dim,
-            bias=config.attention_bias,
+            bias=self._has_bias,
         )
         self.k_proj = nn.Linear(
             config.hidden_size,
             config.num_key_value_heads * self.head_dim,
-            bias=config.attention_bias,
+            bias=self._has_bias,
         )
         self.v_proj = nn.Linear(
             config.hidden_size,
             config.num_key_value_heads * self.head_dim,
-            bias=config.attention_bias,
+            bias=self._has_bias,
         )
 
         self._initialize_parameters()
@@ -61,7 +62,7 @@ class PhiQKVSplitAttention(nn.Module):
         self.k_proj.weight.data = self.qkv_proj.weight.data[q_dim:q_dim + kv_dim, ...]
         self.v_proj.weight.data = self.qkv_proj.weight.data[q_dim + kv_dim:, ...]
 
-        if self.config.attention_bias:
+        if self._has_bias:
             self.q_proj.bias.data = self.qkv_proj.bias.data[:q_dim]
             self.k_proj.bias.data = self.qkv_proj.bias.data[q_dim:q_dim + kv_dim]
             self.v_proj.bias.data = self.qkv_proj.bias.data[q_dim + kv_dim:]
@@ -75,8 +76,10 @@ class PhiQKVSplitAttention(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_value: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        *,
+        past_key_values: Optional[Cache] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -87,20 +90,30 @@ class PhiQKVSplitAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        if past_key_value is not None:
+        cache = past_key_values if past_key_values is not None else past_key_value
+        if cache is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
-        attention_interface: Callable = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            if self.config._attn_implementation == "sdpa" and kwargs.get("output_attentions", False):
-                print(
-                    "`torch.nn.functional.scaled_dot_product_attention` does not support `output_attentions=True`. Falling back to "
-                    'eager attention. This warning can be removed using the argument `attn_implementation="eager"` when loading the model.'
-                )
-            else:
-                attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+        if hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+        else:
+            attention_interface: Callable = eager_attention_forward
+            if self.config._attn_implementation != "eager":
+                if self.config._attn_implementation == "sdpa" and kwargs.get("output_attentions", False):
+                    print(
+                        "`torch.nn.functional.scaled_dot_product_attention` does not support `output_attentions=True`. Falling back to "
+                        'eager attention. This warning can be removed using the argument `attn_implementation="eager"` when loading the model.'
+                    )
+                else:
+                    attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+
+        sliding_window = getattr(self.config, "sliding_window", None)
+        if sliding_window is not None and "sliding_window" not in kwargs:
+            kwargs["sliding_window"] = sliding_window
 
         attn_output, attn_weights = attention_interface(
             self,

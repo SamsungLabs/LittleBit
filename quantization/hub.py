@@ -22,7 +22,14 @@ import torch.nn as nn
 from pathlib import Path, PurePosixPath
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from huggingface_hub import CommitOperationDelete, HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub import (
+    CommitOperationAdd,
+    CommitOperationDelete,
+    HfApi,
+    PyTorchModelHubMixin,
+    snapshot_download,
+    create_repo,
+)
 from huggingface_hub.utils import filter_repo_objects
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -70,7 +77,7 @@ def _install_checkpoint(stage, destination, files):
 
 
 class _CheckpointUploader(HfApi):
-    """Add deletions to upload_folder's commit after the SDK applies its upload filters."""
+    """Upload a staged checkpoint and its deletions in a single commit."""
 
     def __init__(self, token, generated, path_in_repo, delete_patterns):
         super().__init__(token=token)
@@ -78,9 +85,41 @@ class _CheckpointUploader(HfApi):
         self.folder = PurePosixPath((path_in_repo or "").strip("/"))
         self.delete_patterns = delete_patterns
 
+    def upload_checkpoint(
+        self,
+        repo_id,
+        folder_path,
+        *,
+        allow_patterns=None,
+        ignore_patterns=None,
+        commit_message=None,
+        revision=None,
+        **kwargs,
+    ):
+        folder_path = Path(folder_path)
+        selected = filter_repo_objects(
+            sorted(self.generated),
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+        )
+        operations = [
+            CommitOperationAdd(
+                path_in_repo=(self.folder / name).as_posix(),
+                path_or_fileobj=str(folder_path / name),
+            )
+            for name in selected
+        ]
+        return self.create_commit(
+            repo_id=repo_id,
+            operations=operations,
+            repo_type="model",
+            revision=revision,
+            commit_message=commit_message or "Upload LittleBit checkpoint",
+            **kwargs,
+        )
+
     def create_commit(self, repo_id, operations, *, revision=None, parent_commit=None, **kwargs):
-        # Hub 0.x lists main for upload_folder deletions with create_pr=True, even for a
-        # different target branch. Compute both sets of deletions against the actual parent.
+        # Compute obsolete-file and delete_patterns deletions against the actual parent revision.
         info = self.model_info(repo_id, revision=parent_commit or revision, expand=["sha", "siblings"])
         if info.siblings is None:
             names = self.list_repo_files(repo_id, revision=info.sha)
@@ -449,12 +488,23 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
                 with tempfile.TemporaryDirectory(dir=destination) as local_stage:
                     shutil.copytree(stage, local_stage, dirs_exist_ok=True)
                     _install_checkpoint(Path(local_stage), destination, files)
-            api = _CheckpointUploader(token, files, kwargs.get("path_in_repo"), kwargs.pop("delete_patterns", None))
+            path_in_repo = kwargs.pop("path_in_repo", None)
+            delete_patterns = kwargs.pop("delete_patterns", None)
+            allow_patterns = kwargs.pop("allow_patterns", None)
+            ignore_patterns = kwargs.pop("ignore_patterns", None)
+            api = _CheckpointUploader(token, files, path_in_repo, delete_patterns)
 
             def upload():
                 with tmp:
-                    return api.upload_folder(repo_id=repo_id, folder_path=stage, repo_type="model",
-                                             revision=revision or branch, commit_message=commit_message, **kwargs)
+                    return api.upload_checkpoint(
+                        repo_id=repo_id,
+                        folder_path=stage,
+                        allow_patterns=allow_patterns,
+                        ignore_patterns=ignore_patterns,
+                        revision=revision or branch,
+                        commit_message=commit_message,
+                        **kwargs,
+                    )
 
             if run_as_future:
                 future = api.run_as_future(upload)
