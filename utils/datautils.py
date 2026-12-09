@@ -94,7 +94,9 @@ def load_tokenizer(model_id, trust_remote_code=False):
     try:
         print(f"Loading Fast Tokenizer for {model_id}...")
         tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True, trust_remote_code=trust_remote_code)
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as err:
+        if not trust_remote_code and "trust_remote_code" in str(err):
+            raise
         print(f"Fast Tokenizer not found. Falling back to Slow Tokenizer for {model_id}...")
         tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False, trust_remote_code=trust_remote_code)
 
