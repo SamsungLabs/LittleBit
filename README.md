@@ -60,7 +60,7 @@ pip install -r requirements.txt
 ```
 
 > [!IMPORTANT]
-> Keep `transformers` pinned to `4.51.*`. `main.py`, Phi attention patching, and paper reproduction require `4.51.*`.
+> `requirements.txt` pins `transformers==4.51.*` to reproduce the paper results. `main.py`, Phi attention patching, and `LittleBitModel` also support `transformers` 5.x.
 
 ---
 
@@ -96,6 +96,7 @@ Adjust the command for common setups:
 - To target a sub-1-bit budget such as 0.1 bits per weight, set `--eff_bit 0.1`.
 - To log locally without Weights & Biases, set `--report tensorboard`.
 - To load a model repository that requires custom code, pass `--trust_remote_code True`.
+- To reuse a prepacked `Dataset.save_to_disk` directory instead of the tokenizer-hash cache, pass `--dataset_dir /path/to/dataset`.
 
 ## Evaluate a checkpoint
 
