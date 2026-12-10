@@ -2,7 +2,9 @@ import re
 import hashlib
 import argparse
 import datetime
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 
@@ -18,8 +20,7 @@ from quantization.utils import apply_littlebit_patch
 from utils.datautils import prepare_dataset, load_tokenizer
 from utils.kd_utils import KDTrainer
 from utils.misc import setup_logger
-from utils.transformers_compat import from_pretrained_kwargs, warmup_training_kwargs
-from utils.utils import prepare_model_for_training, print_trainable_parameters
+from utils.utils import from_pretrained_compat_kwargs, prepare_model_for_training, print_trainable_parameters
 
 logger = setup_logger(__name__)
 
@@ -104,6 +105,13 @@ def get_save_dir(args):
 
 
 def get_training_arguments(args, save_dir):
+    if not math.isfinite(args.warmup_ratio) or not (0.0 <= args.warmup_ratio <= 1.0):
+        raise ValueError(f"warmup_ratio must be in [0.0, 1.0], got {args.warmup_ratio}")
+    params = inspect.signature(TrainingArguments).parameters
+    use_warmup_steps = "warmup_ratio" not in params or params["warmup_ratio"].default is None
+    if use_warmup_steps and args.warmup_ratio >= 1.0:
+        raise ValueError("warmup_ratio=1.0 is not supported on transformers 5.x (warmup_steps >= 1 means absolute steps)")
+    warmup_kwargs = {"warmup_steps": args.warmup_ratio} if use_warmup_steps else {"warmup_ratio": args.warmup_ratio}
     return TrainingArguments(
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
@@ -121,7 +129,7 @@ def get_training_arguments(args, save_dir):
         deepspeed=args.ds_config_path,
         report_to=args.report,
         run_name=args.run_name,
-        **warmup_training_kwargs(args.warmup_ratio, TrainingArguments),
+        **warmup_kwargs,
     )
 
 
@@ -130,7 +138,8 @@ def load_student_model(args, device_map, torch_dtype):
         args.model_id,
         device_map="cpu",
         low_cpu_mem_usage=True,
-        **from_pretrained_kwargs(torch_dtype, trust_remote_code=args.trust_remote_code),
+        trust_remote_code=args.trust_remote_code,
+        **from_pretrained_compat_kwargs(torch_dtype),
     )
     model.config.use_cache = False
     prepare_model_for_training(model)
@@ -153,7 +162,8 @@ def load_teacher_model(args, num_gpus, torch_dtype, config_path="configs/zero3_i
 
     teacher_model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
-        **from_pretrained_kwargs(torch_dtype, trust_remote_code=args.trust_remote_code),
+        trust_remote_code=args.trust_remote_code,
+        **from_pretrained_compat_kwargs(torch_dtype),
     )
     teacher_model.eval()
     for param in teacher_model.parameters():
@@ -193,7 +203,7 @@ def main():
     logger.info("Loading tokenizer...")
     tokenizer = load_tokenizer(args.model_id, trust_remote_code=args.trust_remote_code)
 
-    logger.info(f"Preparing training data ({args.dataset})...")
+    logger.info(f"Preparing training data ({args.dataset_dir or args.dataset})...")
     datasets = prepare_dataset(args, tokenizer)
 
     logger.info("Loading student model...")

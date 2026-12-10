@@ -238,16 +238,8 @@ def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote)
     _save_checkpoint(src)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"hello": 0})))
     tokenizer.chat_template = "{{ messages[0].content }}"
-    tokenizer.save_pretrained(src)
-    raw_template = src / "chat_template.jinja"
-    if raw_template.exists():
-        # transformers 5.x writes chat_template.jinja by default; inline it to test inline-template replacement.
-        raw_template.unlink()
-        tok_config_path = src / "tokenizer_config.json"
-        tok_config = json.loads(tok_config_path.read_text(encoding="utf-8"))
-        tok_config["chat_template"] = tokenizer.chat_template
-        tok_config_path.write_text(json.dumps(tok_config), encoding="utf-8")
-    assert not raw_template.exists()
+    tokenizer.save_pretrained(src, save_raw_chat_template=False, save_jinja_files=False)
+    assert not (src / "chat_template.jinja").exists()
     model = _load(src, fold=True)
     for destination in [local, repo]:
         (destination / "chat_template.jinja").write_text("stale")
@@ -285,7 +277,7 @@ def test_sharded_export_replaces_single_file(tmp_path, remote, monkeypatch):
     {"ignore_patterns": "model-00001-of-*.safetensors"},
 ])
 def test_partial_sharded_upload_leaves_remote_untouched(tmp_path, remote, monkeypatch, filters):
-    repo, _, commits = remote
+    repo, info, commits = remote
     destination = repo / "export"
     destination.mkdir()
     _save_checkpoint(destination, seed=1)
@@ -297,6 +289,7 @@ def test_partial_sharded_upload_leaves_remote_untouched(tmp_path, remote, monkey
     with pytest.raises(ValueError, match="partial checkpoint"):
         model.push_to_hub("littlebit-tiny", path_in_repo="export", **filters)
 
+    info.assert_not_called()
     commits.assert_not_called()
     assert {p.name: p.read_bytes() for p in destination.iterdir()} == before
 

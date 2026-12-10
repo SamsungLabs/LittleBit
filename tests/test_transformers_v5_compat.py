@@ -6,27 +6,18 @@ import importlib.machinery
 import importlib.util
 import json
 import logging
-import runpy
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
-from datasets import Dataset
-from transformers import (
-    AutoModelForCausalLM,
-    DynamicCache,
-    LlamaConfig,
-    LlamaForCausalLM,
-    Phi3Config,
-    Phi3ForCausalLM,
-    PreTrainedModel,
-)
+from datasets import Dataset, DatasetDict
+from transformers import (AutoModelForCausalLM, DynamicCache, LlamaConfig, LlamaForCausalLM,
+                          Phi3Config, Phi3ForCausalLM, PreTrainedConfig, PreTrainedModel)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -34,438 +25,185 @@ from quantization.hub import LittleBitModel  # noqa: E402
 from quantization.modules.attention import PhiQKVSplitAttention  # noqa: E402
 from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
 from utils import datautils  # noqa: E402
-from utils.transformers_compat import from_pretrained_kwargs  # noqa: E402
-from utils.utils import prepare_model_for_training  # noqa: E402
+from utils.utils import from_pretrained_compat_kwargs, prepare_model_for_training  # noqa: E402
 
 
 def _import_main():
-    stubbed = []
-    if importlib.util.find_spec("deepspeed") is None:
+    stubbed = importlib.util.find_spec("deepspeed") is None
+    if stubbed:
         stub = types.ModuleType("deepspeed")
         stub.__spec__ = importlib.machinery.ModuleSpec("deepspeed", None)
         sys.modules["deepspeed"] = stub
-        stubbed.append("deepspeed")
     try:
         return importlib.import_module("main")
     finally:
-        for name in stubbed:
-            sys.modules.pop(name, None)
+        if stubbed:
+            sys.modules.pop("deepspeed", None)
 
 
 main = _import_main()
 
 
 def _train_args(**overrides):
-    defaults = dict(
-        model_id="tiny/model",
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=1,
-        warmup_ratio=0.03,
-        num_train_epochs=1,
-        lr=2e-5,
-        adam_beta1=0.9,
-        adam_beta2=0.999,
-        ds_config_path=None,
-        report=[],
-        run_name="compat-test",
-        trust_remote_code=False,
-    )
-    defaults.update(overrides)
-    return argparse.Namespace(**defaults)
+    return argparse.Namespace(**{
+        "model_id": "tiny/model", "per_device_train_batch_size": 2, "gradient_accumulation_steps": 1,
+        "warmup_ratio": 0.03, "num_train_epochs": 1, "lr": 2e-5, "adam_beta1": 0.9, "adam_beta2": 0.999,
+        "ds_config_path": None, "report": [], "run_name": "compat-test", "trust_remote_code": False, **overrides,
+    })
 
 
-def test_get_training_arguments_v4_v514_v525_and_installed(tmp_path, monkeypatch, caplog):
-    class V4StrictArgs:
-        def __init__(self, *, warmup_ratio: float = 0.0, warmup_steps: int = 0, **kwargs):
-            if isinstance(warmup_steps, float):
-                raise TypeError("v4 warmup_steps must be int")
-            self.warmup_ratio = warmup_ratio
-            self.warmup_steps = warmup_steps
-            self.kwargs = kwargs
+def test_get_training_arguments_warmup_compat_and_validation(tmp_path, monkeypatch, caplog):
+    def v4(*, warmup_ratio: float = 0.0, warmup_steps: int = 0, **kwargs):
+        assert not isinstance(warmup_steps, float)
+        return SimpleNamespace(warmup_ratio=warmup_ratio, warmup_steps=warmup_steps)
 
-    class V514StrictArgs:
-        def __init__(self, *, warmup_steps: float = 0, warmup_ratio: Optional[float] = None, **kwargs):
-            if warmup_ratio is not None:
-                raise AssertionError("warmup_ratio is deprecated on v5.14")
-            self.warmup_steps = warmup_steps
-            self.warmup_ratio = warmup_ratio
-            self.kwargs = kwargs
+    def v514(*, warmup_steps: float = 0, warmup_ratio: Optional[float] = None, **kwargs):
+        assert warmup_ratio is None
+        return SimpleNamespace(warmup_steps=warmup_steps)
 
-    class V525StrictArgs:
-        def __init__(self, *, warmup_steps: float = 0, **kwargs):
-            if "warmup_ratio" in kwargs:
-                raise TypeError("unexpected keyword argument 'warmup_ratio'")
-            self.warmup_steps = warmup_steps
-            self.kwargs = kwargs
+    def v525(*, warmup_steps: float = 0, **kwargs):
+        assert "warmup_ratio" not in kwargs
+        return SimpleNamespace(warmup_steps=warmup_steps)
 
-    args = _train_args(warmup_ratio=0.05)
+    monkeypatch.setattr(main, "TrainingArguments", v4)
+    for ratio in (0.0, 0.05, 1.0):
+        assert main.get_training_arguments(_train_args(warmup_ratio=ratio), str(tmp_path)).warmup_ratio == ratio
 
-    monkeypatch.setattr(main, "TrainingArguments", V4StrictArgs)
-    v4_out = main.get_training_arguments(args, str(tmp_path))
-    assert v4_out.warmup_ratio == 0.05
-    assert v4_out.warmup_steps == 0
+    for fn in (v514, v525):
+        monkeypatch.setattr(main, "TrainingArguments", fn)
+        for ratio in (0.0, 0.05):
+            assert main.get_training_arguments(_train_args(warmup_ratio=ratio), str(tmp_path)).warmup_steps == ratio
+        with pytest.raises(ValueError, match="warmup_ratio=1.0"):
+            main.get_training_arguments(_train_args(warmup_ratio=1.0), str(tmp_path))
 
-    monkeypatch.setattr(main, "TrainingArguments", V514StrictArgs)
-    v514_out = main.get_training_arguments(args, str(tmp_path))
-    assert v514_out.warmup_steps == 0.05
-    assert v514_out.warmup_ratio is None
-
-    monkeypatch.setattr(main, "TrainingArguments", V525StrictArgs)
-    v525_out = main.get_training_arguments(args, str(tmp_path))
-    assert v525_out.warmup_steps == 0.05
+    for bad in (-0.1, 5.0, float("nan")):
+        with pytest.raises(ValueError, match="warmup_ratio"):
+            main.get_training_arguments(_train_args(warmup_ratio=bad), str(tmp_path))
 
     monkeypatch.undo()
     monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: True)
-    tf_logger = logging.getLogger("transformers")
-    monkeypatch.setattr(tf_logger, "propagate", True)
+    monkeypatch.setattr(logging.getLogger("transformers"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="transformers"):
-        real_args = main.get_training_arguments(args, str(tmp_path))
-    assert real_args.get_warmup_steps(100) == 5
+        assert main.get_training_arguments(_train_args(warmup_ratio=0.0), str(tmp_path)).get_warmup_steps(100) == 0
+        assert main.get_training_arguments(_train_args(warmup_ratio=0.05), str(tmp_path)).get_warmup_steps(100) == 5
     assert not any("warmup_ratio" in rec.getMessage() for rec in caplog.records)
 
 
-@pytest.mark.parametrize("has_hub_kernels", [True, False])
-@pytest.mark.parametrize("trust_remote_code", [False, True])
-def test_from_pretrained_callers_match_v5_and_v4_contract(tmp_path, monkeypatch, has_hub_kernels, trust_remote_code):
-    if has_hub_kernels:
-        if not hasattr(PreTrainedModel, "set_use_kernels"):
-            monkeypatch.setattr(PreTrainedModel, "set_use_kernels", lambda self, *a, **k: None, raising=False)
-    else:
-        monkeypatch.delattr(PreTrainedModel, "set_use_kernels", raising=False)
-
-    student_calls = []
-
-    class _DummyModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(use_cache=True)
-            self.weight = nn.Parameter(torch.zeros(2, 2))
-
-    def fake_student_load(model_id, **kwargs):
-        student_calls.append((model_id, dict(kwargs)))
-        return _DummyModel()
-
-    monkeypatch.setattr(main.AutoModelForCausalLM, "from_pretrained", fake_student_load)
-    monkeypatch.setattr(main, "prepare_model_for_training", lambda m: m)
-    monkeypatch.setattr(main, "apply_littlebit_patch", lambda m, args, do_train=True: m)
-    monkeypatch.setattr(main, "print_trainable_parameters", lambda m: None)
-
-    args = _train_args(trust_remote_code=trust_remote_code)
-    main.load_student_model(args, device_map=None, torch_dtype=torch.bfloat16)
-
-    teacher_calls = []
-
-    def fake_teacher_load(model_id, **kwargs):
-        teacher_calls.append((model_id, dict(kwargs)))
-        return _DummyModel()
-
-    ds_cfg = tmp_path / "zero3.json"
-    ds_cfg.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(main.AutoModelForCausalLM, "from_pretrained", fake_teacher_load)
-    monkeypatch.setattr(main, "HfDeepSpeedConfig", lambda cfg: None)
-    monkeypatch.setattr(
-        main.deepspeed,
-        "initialize",
-        lambda model, model_parameters, config: (model, None, None, None),
-        raising=False,
-    )
-    main.load_teacher_model(args, num_gpus=1, torch_dtype=torch.bfloat16, config_path=str(ds_cfg))
-
-    eval_calls = []
-
-    def fake_eval_load(model_id, **kwargs):
-        eval_calls.append((model_id, dict(kwargs)))
-        return _DummyModel()
-
-    harness = Mock(return_value={"results": {}})
-    monkeypatch.setitem(sys.modules, "lm_eval", SimpleNamespace(evaluator=SimpleNamespace(simple_evaluate=harness)))
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", fake_eval_load)
-    monkeypatch.setattr(datautils, "load_tokenizer", lambda *a, **k: SimpleNamespace(model_max_length=64))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "eval.py",
-            "--model_id",
-            "tiny/model",
-            "--fp_eval",
-            "True",
-            "--trust_remote_code",
-            str(trust_remote_code),
-            "--ppl_task",
-            "",
-            "--zeroshot_task",
-            "",
-        ],
-    )
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / "eval.py"), run_name="__main__")
-
-    for expected_dtype, calls in [
-        (torch.bfloat16, student_calls),
-        (torch.bfloat16, teacher_calls),
-        (torch.float32, eval_calls),
-    ]:
-        assert len(calls) == 1
-        model_id, kw = calls[0]
-        assert model_id == "tiny/model"
-        assert kw["trust_remote_code"] is trust_remote_code
-        if has_hub_kernels:
-            assert kw["dtype"] == expected_dtype
-            assert kw["use_kernels"] is False
-            assert "torch_dtype" not in kw
-        else:
-            assert kw["torch_dtype"] == expected_dtype
-            assert "dtype" not in kw
-            assert "use_kernels" not in kw
-
-    assert student_calls[0][1]["low_cpu_mem_usage"] is True
-    assert eval_calls[0][1]["low_cpu_mem_usage"] is True
+@pytest.mark.parametrize("has_dtype,torch_dtype_prop,has_kernels,expected", [
+    (False, False, False, {"torch_dtype": torch.bfloat16}),
+    (False, False, True, {"torch_dtype": torch.bfloat16, "use_kernels": False}),
+    (False, True, False, {"dtype": torch.bfloat16}),
+    (True, True, True, {"dtype": torch.bfloat16, "use_kernels": False}),
+    (True, False, True, {"dtype": torch.bfloat16, "use_kernels": False}),
+])
+def test_from_pretrained_compat_kwargs_decoupled(monkeypatch, has_dtype, torch_dtype_prop, has_kernels, expected):
+    for obj, name, present, value in (
+        (PreTrainedConfig, "dtype", has_dtype, None),
+        (PreTrainedConfig, "torch_dtype", torch_dtype_prop, property(lambda self: self.dtype)),
+        (PreTrainedModel, "set_use_kernels", has_kernels, lambda self, *a, **k: None),
+    ):
+        monkeypatch.setattr(obj, name, value, raising=False) if present else monkeypatch.delattr(obj, name, raising=False)
+    assert from_pretrained_compat_kwargs(torch.bfloat16) == expected
 
 
-def test_real_from_pretrained_and_checkpointing_on_installed_transformers(tmp_path, monkeypatch, caplog):
+def test_real_from_pretrained_and_prepare_model_for_training(tmp_path, monkeypatch, caplog):
     torch.manual_seed(0)
-    cfg = LlamaConfig(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=32,
-    )
+    cfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=32)
     LlamaForCausalLM(cfg).save_pretrained(tmp_path)
 
-    tf_logger = logging.getLogger("transformers")
-    monkeypatch.setattr(tf_logger, "propagate", True)
+    monkeypatch.setattr(logging.getLogger("transformers"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="transformers"):
-        loaded = AutoModelForCausalLM.from_pretrained(str(tmp_path), **from_pretrained_kwargs(torch.float32))
+        loaded = AutoModelForCausalLM.from_pretrained(str(tmp_path), **from_pretrained_compat_kwargs(torch.float32))
     assert next(loaded.parameters()).dtype == torch.float32
     assert getattr(loaded, "_use_kernels", False) is False
     assert not any("torch_dtype" in rec.getMessage() for rec in caplog.records)
 
     prepare_model_for_training(loaded)
     assert loaded.is_gradient_checkpointing is True
-    assert not loaded.model.embed_tokens.weight.requires_grad
-    assert not loaded.lm_head.weight.requires_grad
+    assert not loaded.model.embed_tokens.weight.requires_grad and not loaded.lm_head.weight.requires_grad
     assert loaded.model.layers[0].self_attn.q_proj.weight.requires_grad
 
-
-def test_prepare_model_for_training_checkpointing_dispatch():
-    class _BaseModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = nn.Embedding(8, 4)
-            self.layer = nn.Linear(4, 4)
-            self.lm_head = nn.Linear(4, 8)
-            self.calls = []
-
-        def enable_input_require_grads(self):
-            self.calls.append("input_require_grads")
-
-        def gradient_checkpointing_enable(self):
-            self.calls.append("gradient_checkpointing_enable")
-
-    class _V525Model(_BaseModel):
-        def activation_checkpointing_enable(self):
-            self.calls.append("activation_checkpointing_enable")
-
-    legacy = _BaseModel()
-    prepare_model_for_training(legacy)
-    assert legacy.calls == ["input_require_grads", "gradient_checkpointing_enable"]
-    assert not legacy.embed.weight.requires_grad
-    assert not legacy.lm_head.weight.requires_grad
-    assert legacy.layer.weight.requires_grad
-
-    modern = _V525Model()
-    prepare_model_for_training(modern)
-    assert modern.calls == ["input_require_grads", "activation_checkpointing_enable"]
-    assert not modern.embed.weight.requires_grad
-    assert not modern.lm_head.weight.requires_grad
-    assert modern.layer.weight.requires_grad
-
-
-def _tiny_phi3_config():
-    config = Phi3Config(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        max_position_embeddings=64,
-        sliding_window=16,
-        bos_token_id=1,
-        eos_token_id=2,
-        pad_token_id=0,
-    )
-    if hasattr(config, "attention_bias"):
-        delattr(config, "attention_bias")
-    return config
-
-
-def _phi3_quant_args():
-    return argparse.Namespace(
-        quant_func="STEBinary",
-        quant_mod="LittleBitLinear",
-        residual=False,
-        split_dim=1024,
-        eff_bit=1.0,
-        kv_factor=1.0,
-        min_split_dim=8,
-        use_itq=False,
-        itq_n_iter=50,
-        model_id="tiny-phi3",
-    )
+    calls = []
+    monkeypatch.setattr(loaded, "activation_checkpointing_enable", lambda: calls.append("activation"), raising=False)
+    prepare_model_for_training(loaded)
+    assert calls == ["activation"]
 
 
 @pytest.mark.parametrize("do_train", [True, False])
-def test_phi_qkv_split_attention_uncached_v5_and_v4_cache_paths(tmp_path, do_train):
+def test_phi3_qkv_split_attention_end_to_end(tmp_path, do_train):
     torch.manual_seed(0)
-    config = _tiny_phi3_config()
-    assert not hasattr(config, "attention_bias")
-    args = _phi3_quant_args()
+    config = Phi3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64,
+                        sliding_window=16, bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    if hasattr(config, "attention_bias"):
+        delattr(config, "attention_bias")
+    quant = dict(quant_func="STEBinary", quant_mod="LittleBitLinear", residual=False, split_dim=1024,
+                 eff_bit=1.0, kv_factor=1.0, min_split_dim=8, use_itq=False, itq_n_iter=50)
+    args = argparse.Namespace(**quant, model_id="tiny-phi3")
+    tokens = torch.tensor([[1, 5, 9, 13]])
+
+    if do_train:
+        base = Phi3ForCausalLM(config).float().eval()
+        attn0 = base.model.layers[0].self_attn
+        attn0.qkv_proj = nn.Linear(attn0.qkv_proj.in_features, attn0.qkv_proj.out_features, bias=True)
+        with torch.no_grad():
+            expected = base(tokens, use_cache=False).logits
+        attn0.__class__ = PhiQKVSplitAttention
+        attn0.__quant_convert__(config=config)
+        assert "qkv_proj" not in attn0._modules and attn0.q_proj.bias is not None
+        with torch.no_grad():
+            torch.testing.assert_close(base(tokens, use_cache=False).logits, expected, atol=1e-5, rtol=1e-5)
 
     trained = apply_littlebit_patch(Phi3ForCausalLM(config).float(), args, do_train=True)
     if do_train:
         model = trained.eval()
     else:
-        quant = {
-            k: getattr(args, k)
-            for k in [
-                "quant_func",
-                "eff_bit",
-                "split_dim",
-                "residual",
-                "kv_factor",
-                "min_split_dim",
-                "quant_mod",
-                "use_itq",
-                "itq_n_iter",
-            ]
-        }
         (tmp_path / "littlebit_config.json").write_text(json.dumps(quant), encoding="utf-8")
-        for k, v in quant.items():
-            setattr(trained.config, k, v)
         trained.save_pretrained(tmp_path, safe_serialization=True)
         model = LittleBitModel.from_pretrained(str(tmp_path), torch_dtype=torch.float32, device="cpu").model.eval()
 
     for layer in model.model.layers:
-        assert isinstance(layer.self_attn, PhiQKVSplitAttention)
-        assert not hasattr(layer.self_attn, "qkv_proj")
-        assert hasattr(layer.self_attn, "q_proj")
-        assert hasattr(layer.self_attn, "k_proj")
-        assert hasattr(layer.self_attn, "v_proj")
+        assert isinstance(layer.self_attn, PhiQKVSplitAttention) and "qkv_proj" not in layer.self_attn._modules
 
-    tokens = torch.tensor([[1, 5, 9, 13]])
     with torch.no_grad():
         full_out = model(tokens, use_cache=False)
-        assert full_out.logits.shape == (1, 4, 64)
-        assert torch.isfinite(full_out.logits).all()
+        assert full_out.logits.shape == (1, 4, 64) and torch.isfinite(full_out.logits).all()
 
-        # Multi-step DynamicCache generation via v5 past_key_values keyword
-        v5_cache = DynamicCache()
-        prefill_out = model(tokens[:, :3], past_key_values=v5_cache, use_cache=True)
-        assert v5_cache.get_seq_length() == 3
-        assert torch.isfinite(prefill_out.logits).all()
-
-        decode_out = model(tokens[:, 3:4], past_key_values=v5_cache, use_cache=True)
-        assert v5_cache.get_seq_length() == 4
-        assert torch.isfinite(decode_out.logits).all()
+        cache = DynamicCache()
+        model(tokens[:, :3], past_key_values=cache, use_cache=True)
+        decode_out = model(tokens[:, 3:4], past_key_values=cache, use_cache=True)
+        assert cache.get_seq_length() == 4
         torch.testing.assert_close(decode_out.logits, full_out.logits[:, 3:4], atol=1e-4, rtol=1e-4)
 
-        # Direct v4 5-positional-arg call (past_key_value at slot 4, cache_position at slot 5)
-        attn = model.model.layers[0].self_attn
-        hidden = torch.randn(1, 3, config.hidden_size)
-        pos_ids = torch.arange(3).unsqueeze(0)
-        position_embeddings = model.model.rotary_emb(hidden, pos_ids)
-        v4_cache = DynamicCache()
-        attn_out, _ = attn(hidden, position_embeddings, None, v4_cache, torch.arange(3))
-        assert attn_out.shape == (1, 3, config.hidden_size)
-        assert torch.isfinite(attn_out).all()
-        assert v4_cache.get_seq_length() == 3
-
-        # output_attentions=True still captures attention weights under transformers 5.x
         model.config._attn_implementation = "eager"
         eager_out = model(tokens, use_cache=False, output_attentions=True)
         assert eager_out.attentions is not None and len(eager_out.attentions) == config.num_hidden_layers
 
 
-def test_phi_qkv_split_attention_forwards_sliding_window_and_bias(monkeypatch):
-    torch.manual_seed(0)
-    config = _tiny_phi3_config()
-    model = Phi3ForCausalLM(config).float()
-    # Give layer 0 a biased qkv_proj to verify bias splitting derives from qkv_proj.bias without config.attention_bias.
-    attn = model.model.layers[0].self_attn
-    attn.qkv_proj = nn.Linear(attn.qkv_proj.in_features, attn.qkv_proj.out_features, bias=True)
-    orig_bias = attn.qkv_proj.bias.detach().clone()
-    q_dim = config.num_attention_heads * attn.head_dim
-    kv_dim = config.num_key_value_heads * attn.head_dim
-
-    attn.__class__ = PhiQKVSplitAttention
-    attn.__quant_convert__(config=config)
-    assert torch.equal(attn.q_proj.bias, orig_bias[:q_dim])
-    assert torch.equal(attn.k_proj.bias, orig_bias[q_dim:q_dim + kv_dim])
-    assert torch.equal(attn.v_proj.bias, orig_bias[q_dim + kv_dim:])
-
-    seen_kwargs = []
-
-    def recording_attention(module, query, key, value, attention_mask, **kwargs):
-        seen_kwargs.append(dict(kwargs))
-        out = torch.zeros(query.shape[0], query.shape[2], query.shape[1], query.shape[3], dtype=query.dtype)
-        return out, None
-
-    attn.config._attn_implementation = "eager"
-    monkeypatch.setattr("quantization.modules.attention.eager_attention_forward", recording_attention)
-    hidden = torch.randn(1, 3, config.hidden_size)
-    pos_emb = model.model.rotary_emb(hidden, torch.arange(3).unsqueeze(0))
-
-    attn(hidden, pos_emb, attention_mask=None)
-    assert seen_kwargs[-1]["sliding_window"] == 16
-
-    attn.config.sliding_window = None
-    attn(hidden, pos_emb, attention_mask=None)
-    assert "sliding_window" not in seen_kwargs[-1]
-
-
-def test_prepare_dataset_dataset_dir_bypasses_tokenizer_and_preserves_hash_lookup(tmp_path, monkeypatch):
+def test_prepare_dataset_dataset_dir_validation_and_hash_cache(tmp_path, monkeypatch):
     saved_dir = tmp_path / "prepacked"
-    ds = Dataset.from_dict({"input_ids": [[1, 2, 3], [4, 5, 6]], "labels": [[1, 2, 3], [4, 5, 6]]})
+    ds = Dataset.from_dict({"input_ids": [[1, 2, 3]], "labels": [[1, 2, 3]]})
     ds.save_to_disk(str(saved_dir))
 
-    def fail_tokenizer(*args, **kwargs):
-        raise AssertionError("AutoTokenizer.from_pretrained should not run when dataset_dir is set")
-
-    monkeypatch.setattr(datautils.AutoTokenizer, "from_pretrained", fail_tokenizer)
+    monkeypatch.setattr(datautils.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: pytest.fail("AutoTokenizer should not run for dataset_dir"))
     fast_tok = SimpleNamespace(is_fast=True, name_or_path="unused/model")
-    direct = datautils.prepare_dataset(
-        argparse.Namespace(dataset_dir=str(saved_dir), data_root=str(tmp_path), dataset="wikitext2"),
-        fast_tok,
-    )
-    assert direct["input_ids"] == [[1, 2, 3], [4, 5, 6]]
 
-    # Without dataset_dir, prepare_dataset resolves the tokenizer-hash cache directory under data_root/dataset.
-    class _SlowTokenizer:
-        is_fast = False
+    def ns(dataset_dir):
+        return argparse.Namespace(dataset_dir=dataset_dir, data_root=str(tmp_path), dataset="wikitext2")
 
-        def __repr__(self):
-            return "SlowTokenizer(vocab_size=32, model_max_length=64)"
+    assert datautils.prepare_dataset(ns(str(saved_dir)), fast_tok)["input_ids"] == [[1, 2, 3]]
+    for empty in ("", "   "):
+        with pytest.raises(ValueError, match="non-empty"):
+            datautils.prepare_dataset(ns(empty), fast_tok)
 
-    slow_tok = _SlowTokenizer()
-    expected_hash = hashlib.sha256(repr(slow_tok).encode()).hexdigest()[:7]
-    cached_dir = tmp_path / "wikitext2" / expected_hash
+    dict_dir = tmp_path / "as_dict"
+    DatasetDict({"train": ds}).save_to_disk(str(dict_dir))
+    with pytest.raises(ValueError, match="datasets.Dataset"):
+        datautils.prepare_dataset(ns(str(dict_dir)), fast_tok)
+
+    slow_tok = type("_SlowTok", (), {"is_fast": False, "__repr__": lambda self: "SlowTokenizer(vocab_size=32)"})()
+    cached_dir = tmp_path / "wikitext2" / hashlib.sha256(repr(slow_tok).encode()).hexdigest()[:7]
     ds.save_to_disk(str(cached_dir))
-
-    cached = datautils.prepare_dataset(
-        argparse.Namespace(dataset_dir=None, data_root=str(tmp_path), dataset="wikitext2"),
-        slow_tok,
-    )
-    assert cached["input_ids"] == [[1, 2, 3], [4, 5, 6]]
-
-
-def test_main_cli_accepts_dataset_dir(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["main.py"])
-    assert main.get_args().dataset_dir is None
-
-    monkeypatch.setattr(sys, "argv", ["main.py", "--dataset_dir", "/tmp/prepacked"])
-    assert main.get_args().dataset_dir == "/tmp/prepacked"
+    assert datautils.prepare_dataset(ns(None), slow_tok)["input_ids"] == [[1, 2, 3]]

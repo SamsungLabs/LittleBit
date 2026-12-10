@@ -245,6 +245,17 @@ def test_registered_delegating_model_loads_torchscript_clone(tmp_path, clone_det
     assert torch.equal(head, state["model.embed_tokens.weight"])
 
 
+def _patch_cpu_tie_weights(monkeypatch, fn):
+    original = LlamaForCausalLM.tie_weights
+
+    def wrapper(self, *args, **kwargs):
+        if self.get_input_embeddings().weight.is_meta:
+            return original(self, *args, **kwargs)
+        return fn(self)
+
+    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", wrapper)
+
+
 @pytest.mark.parametrize("fake_head", [None, 0., 1.])
 def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch, fake_head):
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
@@ -256,19 +267,12 @@ def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch,
 
     if fake_head is None:
         assert _load(tmp_path).model.get_output_embeddings().weight.count_nonzero() == 0
-    elif _HAS_TORCHSCRIPT_CLONE:
-        def unrelated_head(self, output, source):
-            output.weight = torch.nn.Parameter(torch.full_like(source.weight, fake_head))
-
-        monkeypatch.setattr(LlamaForCausalLM, "_tie_or_clone_weights", unrelated_head)
-        with pytest.raises(RuntimeError, match="lm_head.weight"):
-            _load(tmp_path)
     else:
-        def unrelated_head(self, *args, **kwargs):
+        def unrelated_head(self):
             source = self.get_input_embeddings().weight
             self.get_output_embeddings().weight = torch.nn.Parameter(torch.full_like(source, fake_head))
 
-        monkeypatch.setattr(LlamaForCausalLM, "tie_weights", unrelated_head)
+        _patch_cpu_tie_weights(monkeypatch, unrelated_head)
         with pytest.raises(RuntimeError, match="lm_head.weight"):
             _load(tmp_path)
 
@@ -276,17 +280,14 @@ def test_zero_embedding_requires_a_real_torchscript_clone(tmp_path, monkeypatch,
 def test_modified_torchscript_clone_is_not_a_tied_weight(tmp_path, monkeypatch):
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
     _update_config(tmp_path / "config.json", torchscript=True)
-    tie_weights = LlamaForCausalLM.tie_weights
 
-    def zero_head(self, *args, **kwargs):
-        tie_weights(self, *args, **kwargs)
-        if not _HAS_TORCHSCRIPT_CLONE:
-            self.get_output_embeddings().weight = torch.nn.Parameter(self.get_input_embeddings().weight.clone())
-        if not self.get_output_embeddings().weight.is_meta:
-            with torch.no_grad():
-                self.get_output_embeddings().weight.zero_()
+    def zero_head(self):
+        head = torch.nn.Parameter(self.get_input_embeddings().weight.clone())
+        with torch.no_grad():
+            head.zero_()
+        self.get_output_embeddings().weight = head
 
-    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", zero_head)
+    _patch_cpu_tie_weights(monkeypatch, zero_head)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
 
@@ -296,19 +297,11 @@ def test_later_tie_hook_cannot_replace_the_clone_with_an_equal_head(tmp_path, mo
     _update_config(tmp_path / "config.json", torchscript=True)
     independent = load_file(tmp_path / "model.safetensors")["model.embed_tokens.weight"]
 
-    if _HAS_TORCHSCRIPT_CLONE:
-        def replace_head(self):
-            self.lm_head.weight = torch.nn.Parameter(independent)
+    def replace_head(self):
+        _ = self.get_input_embeddings().weight.clone()
+        self.lm_head.weight = torch.nn.Parameter(independent.clone())
 
-        monkeypatch.setattr(LlamaForCausalLM, "_tie_weights", replace_head, raising=False)
-    else:
-        def replace_head(self, *args, **kwargs):
-            if self.get_input_embeddings().weight.is_meta:
-                return
-            _ = self.get_input_embeddings().weight.clone()
-            self.lm_head.weight = torch.nn.Parameter(independent.clone())
-
-        monkeypatch.setattr(LlamaForCausalLM, "tie_weights", replace_head)
+    _patch_cpu_tie_weights(monkeypatch, replace_head)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
 
@@ -316,7 +309,7 @@ def test_later_tie_hook_cannot_replace_the_clone_with_an_equal_head(tmp_path, mo
 def test_noop_torchscript_tie_does_not_supply_the_head(tmp_path, monkeypatch):
     _save_checkpoint(tmp_path, tie_word_embeddings=True)
     _update_config(tmp_path / "config.json", torchscript=True)
-    monkeypatch.setattr(LlamaForCausalLM, "tie_weights", lambda self, *args, **kwargs: None)
+    _patch_cpu_tie_weights(monkeypatch, lambda self: None)
     with pytest.raises(RuntimeError, match="lm_head.weight"):
         _load(tmp_path)
 
