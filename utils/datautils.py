@@ -35,7 +35,7 @@ from itertools import chain
 import datasets
 import numpy as np
 import torch
-from datasets import concatenate_datasets, load_dataset, load_from_disk
+from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from transformers import AutoTokenizer
 
 from utils.misc import setup_logger
@@ -54,6 +54,17 @@ def set_seed(seed):
 
 
 def prepare_dataset(args, tokenizer):
+    dataset_dir = getattr(args, "dataset_dir", None)
+    if dataset_dir is not None:
+        dataset_dir = str(dataset_dir).strip()
+        if not dataset_dir:
+            raise ValueError("--dataset_dir must be a non-empty path")
+        logger.info(f"Loading prepared dataset from disk at '{dataset_dir}'")
+        loaded = load_from_disk(dataset_dir)
+        if not isinstance(loaded, Dataset):
+            raise ValueError(f"--dataset_dir must point to a datasets.Dataset, got {type(loaded).__name__}")
+        return loaded
+
     try:
         if tokenizer.is_fast:
             hash_tokenizer = AutoTokenizer.from_pretrained(

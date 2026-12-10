@@ -192,7 +192,7 @@ def test_push_to_hub_uploads_the_prepared_directory(tmp_path, remote, revision_o
                                **{revision_option: "release"})
 
     assert result.commit_url == "https://huggingface.co/user/littlebit-tiny/commit/fake"
-    assert str(result) == "https://huggingface.co/user/littlebit-tiny/tree/refs%2Fpr%2F1/export"
+    assert result.pr_revision == "refs/pr/1"
     assert result.commit_message == "test push"
     assert commits.call_count == 1
     assert info.call_args.kwargs["revision"] == commits.call_args.kwargs["revision"] == "release"
@@ -238,7 +238,7 @@ def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote)
     _save_checkpoint(src)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"hello": 0})))
     tokenizer.chat_template = "{{ messages[0].content }}"
-    tokenizer.save_pretrained(src)
+    tokenizer.save_pretrained(src, save_raw_chat_template=False, save_jinja_files=False)
     assert not (src / "chat_template.jinja").exists()
     model = _load(src, fold=True)
     for destination in [local, repo]:
@@ -250,6 +250,7 @@ def test_tokenizer_replacement_removes_superseded_raw_template(tmp_path, remote)
     model.save_pretrained(local)
     model.push_to_hub("littlebit-tiny")
     for destination in [local, repo]:
+        assert not (destination / "chat_template.jinja").exists()
         saved = AutoTokenizer.from_pretrained(destination)
         assert saved.apply_chat_template([{"role": "user", "content": "hello"}], tokenize=False) == "hello"
         assert (destination / "custom.jinja").read_text() == "keep"
@@ -276,7 +277,7 @@ def test_sharded_export_replaces_single_file(tmp_path, remote, monkeypatch):
     {"ignore_patterns": "model-00001-of-*.safetensors"},
 ])
 def test_partial_sharded_upload_leaves_remote_untouched(tmp_path, remote, monkeypatch, filters):
-    repo, _, commits = remote
+    repo, info, commits = remote
     destination = repo / "export"
     destination.mkdir()
     _save_checkpoint(destination, seed=1)
@@ -288,6 +289,7 @@ def test_partial_sharded_upload_leaves_remote_untouched(tmp_path, remote, monkey
     with pytest.raises(ValueError, match="partial checkpoint"):
         model.push_to_hub("littlebit-tiny", path_in_repo="export", **filters)
 
+    info.assert_not_called()
     commits.assert_not_called()
     assert {p.name: p.read_bytes() for p in destination.iterdir()} == before
 

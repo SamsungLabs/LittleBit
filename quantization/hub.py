@@ -22,7 +22,14 @@ import torch.nn as nn
 from pathlib import Path, PurePosixPath
 from typing import Optional, Dict, Any
 from dataclasses import dataclass, asdict
-from huggingface_hub import CommitOperationDelete, HfApi, PyTorchModelHubMixin, snapshot_download, create_repo
+from huggingface_hub import (
+    CommitOperationAdd,
+    CommitOperationDelete,
+    HfApi,
+    PyTorchModelHubMixin,
+    snapshot_download,
+    create_repo,
+)
 from huggingface_hub.utils import filter_repo_objects
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -69,39 +76,66 @@ def _install_checkpoint(stage, destination, files):
         (destination / name).unlink()
 
 
-class _CheckpointUploader(HfApi):
-    """Add deletions to upload_folder's commit after the SDK applies its upload filters."""
+def _upload_checkpoint(
+    api,
+    *,
+    repo_id,
+    folder_path,
+    generated,
+    path_in_repo=None,
+    allow_patterns=None,
+    ignore_patterns=None,
+    delete_patterns=None,
+    commit_message=None,
+    revision=None,
+    parent_commit=None,
+    **kwargs,
+):
+    folder_path = Path(folder_path)
+    folder = PurePosixPath((path_in_repo or "").strip("/"))
+    selected_list = list(
+        filter_repo_objects(sorted(generated), allow_patterns=allow_patterns, ignore_patterns=ignore_patterns)
+    )
+    selected = set(selected_list)
+    # Fail fast on partial-checkpoint filters before any remote RPC.
+    _obsolete_files(set(), generated, selected)
 
-    def __init__(self, token, generated, path_in_repo, delete_patterns):
-        super().__init__(token=token)
-        self.generated = generated
-        self.folder = PurePosixPath((path_in_repo or "").strip("/"))
-        self.delete_patterns = delete_patterns
+    info = api.model_info(repo_id, revision=parent_commit or revision, expand=["sha", "siblings"])
+    names = (
+        api.list_repo_files(repo_id, revision=info.sha)
+        if info.siblings is None
+        else (entry.rfilename for entry in info.siblings)
+    )
+    remote = {}
+    for name in names:
+        path = PurePosixPath(name)
+        if folder in path.parents:
+            remote[path.relative_to(folder).as_posix()] = name
 
-    def create_commit(self, repo_id, operations, *, revision=None, parent_commit=None, **kwargs):
-        # Hub 0.x lists main for upload_folder deletions with create_pr=True, even for a
-        # different target branch. Compute both sets of deletions against the actual parent.
-        info = self.model_info(repo_id, revision=parent_commit or revision, expand=["sha", "siblings"])
-        if info.siblings is None:
-            names = self.list_repo_files(repo_id, revision=info.sha)
-        else:
-            names = (entry.rfilename for entry in info.siblings)
-        remote = {}
-        for name in names:
-            path = PurePosixPath(name)
-            if self.folder in path.parents:
-                remote[path.relative_to(self.folder).as_posix()] = name
+    deletions = _obsolete_files(remote.keys(), generated, selected)
+    if delete_patterns:
+        deletions.update(filter_repo_objects(remote, allow_patterns=delete_patterns))
 
-        operations = list(operations)
-        selected = {PurePosixPath(op.path_in_repo).relative_to(self.folder).as_posix() for op in operations}
-        deletions = _obsolete_files(remote.keys(), self.generated, selected)
-        if self.delete_patterns:
-            deletions.update(filter_repo_objects(remote, allow_patterns=self.delete_patterns))
-        for name in sorted(deletions - selected):
-            if remote[name] != ".gitattributes":
-                operations.append(CommitOperationDelete(remote[name], is_folder=False))
-        return super().create_commit(repo_id=repo_id, operations=operations, revision=revision,
-                                     parent_commit=parent_commit or info.sha, **kwargs)
+    operations = [
+        CommitOperationAdd(
+            path_in_repo=(folder / name).as_posix(),
+            path_or_fileobj=str(folder_path / name),
+        )
+        for name in selected_list
+    ]
+    for name in sorted(deletions - selected):
+        if remote[name] != ".gitattributes":
+            operations.append(CommitOperationDelete(remote[name], is_folder=False))
+
+    return api.create_commit(
+        repo_id=repo_id,
+        operations=operations,
+        repo_type="model",
+        revision=revision,
+        parent_commit=parent_commit or info.sha,
+        commit_message=commit_message or "Upload LittleBit checkpoint",
+        **kwargs,
+    )
 
 
 @dataclass
@@ -416,9 +450,9 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
             private: Create repository as private
             token: HuggingFace API token (uses cached token if None)
             local_dir: Optional directory to keep a copy of the files prepared for upload
-            **kwargs: HfApi.upload_folder options, including revision (or branch), create_pr,
-                path_in_repo, allow_patterns, ignore_patterns and delete_patterns. run_as_future=True
-                returns a Future and retains the serialized checkpoint until the upload finishes.
+            **kwargs: HfApi.create_commit options (plus path_in_repo, allow_patterns, ignore_patterns,
+                delete_patterns, branch). run_as_future=True returns a Future and retains the serialized
+                checkpoint until the upload finishes.
 
         Returns:
             The SDK's CommitInfo, or a Future resolving to it with run_as_future=True.
@@ -449,12 +483,19 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
                 with tempfile.TemporaryDirectory(dir=destination) as local_stage:
                     shutil.copytree(stage, local_stage, dirs_exist_ok=True)
                     _install_checkpoint(Path(local_stage), destination, files)
-            api = _CheckpointUploader(token, files, kwargs.get("path_in_repo"), kwargs.pop("delete_patterns", None))
+            api = HfApi(token=token)
 
             def upload():
                 with tmp:
-                    return api.upload_folder(repo_id=repo_id, folder_path=stage, repo_type="model",
-                                             revision=revision or branch, commit_message=commit_message, **kwargs)
+                    return _upload_checkpoint(
+                        api,
+                        repo_id=repo_id,
+                        folder_path=stage,
+                        generated=files,
+                        revision=revision or branch,
+                        commit_message=commit_message,
+                        **kwargs,
+                    )
 
             if run_as_future:
                 future = api.run_as_future(upload)

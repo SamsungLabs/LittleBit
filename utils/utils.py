@@ -1,3 +1,16 @@
+def from_pretrained_compat_kwargs(torch_dtype):
+    from transformers import PreTrainedConfig, PreTrainedModel
+
+    use_dtype = (
+        hasattr(PreTrainedConfig, "dtype")
+        or isinstance(getattr(PreTrainedConfig, "torch_dtype", None), property)
+    )
+    kwargs = {"dtype": torch_dtype} if use_dtype else {"torch_dtype": torch_dtype}
+    if hasattr(PreTrainedModel, "set_use_kernels"):
+        kwargs["use_kernels"] = False
+    return kwargs
+
+
 def print_trainable_parameters(model):
     """
     Prints the number of trainable parameters in the model.
@@ -29,5 +42,5 @@ def prepare_model_for_training(model, exclude=("lm_head", "embed")):
         model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
     # enable gradient checkpointing for memory efficiency
-    model.gradient_checkpointing_enable()
+    (getattr(model, "activation_checkpointing_enable", None) or model.gradient_checkpointing_enable)()
     return model
