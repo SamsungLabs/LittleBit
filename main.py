@@ -87,6 +87,9 @@ def get_args():
     parser.add_argument("--resume", type=str2bool, default=False,
                         help="Continue from the newest checkpoint in save_dir/f_name if one exists. "
                              "Requires a fixed --f_name so the run folder is the same each time.")
+    parser.add_argument("--empty_cache_steps", type=int, default=0,
+                        help="Release cached GPU memory every N micro-steps (0 = never). Helps long runs on small GPUs "
+                             "where memory fragmentation slowly grows until VRAM spills or runs out.")
     parser.add_argument("--exp_name", type=str, default="LittleBit")
     parser.add_argument("--run_name", type=str, default="my_run")
     parser.add_argument("--report", nargs="+", default=["wandb"], choices=["wandb", "tensorboard"])
@@ -136,6 +139,7 @@ def get_training_arguments(args, save_dir):
         save_strategy="steps" if args.save_steps > 0 else "no",
         save_steps=args.save_steps if args.save_steps > 0 else 10000,
         save_total_limit=args.save_total_limit,
+        torch_empty_cache_steps=args.empty_cache_steps if args.empty_cache_steps > 0 else None,
         output_dir=save_dir,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",

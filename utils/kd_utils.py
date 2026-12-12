@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from transformers import Trainer
 
 
@@ -24,11 +25,25 @@ class KDTrainer(Trainer):
         with LittleBitLinear.unpacked_state_dict():
             return super()._save_checkpoint(model, trial)
 
-    def ce_loss(self, student_logits, teacher_logits):
+    @staticmethod
+    def _kl_sum(student_logits, teacher_logits):
         model_output_log_prob = F.log_softmax(student_logits, dim=-1)
         real_output_soft = F.softmax(teacher_logits, dim=-1)
+        return F.kl_div(model_output_log_prob, real_output_soft, reduction="sum")
 
-        return F.kl_div(model_output_log_prob, real_output_soft, reduction="batchmean")
+    def ce_loss(self, student_logits, teacher_logits, chunk_size=256):
+        # Same value as F.kl_div(..., reduction="batchmean"), but computed over chunks of sequence
+        # positions with activation checkpointing, so the full (seq x vocab) softmax / KL tensors
+        # are never held in memory at once. Cuts peak VRAM by several hundred MB on small GPUs.
+        total = 0
+        for i in range(0, student_logits.size(1), chunk_size):
+            total = total + torch.utils.checkpoint.checkpoint(
+                self._kl_sum,
+                student_logits[:, i:i + chunk_size],
+                teacher_logits[:, i:i + chunk_size],
+                use_reentrant=False,
+            )
+        return total / student_logits.size(0)
 
     def mse_loss(self, student_logits, teacher_logits):
         device_type = "cuda" if torch.cuda.is_available() else "cpu"
