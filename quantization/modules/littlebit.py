@@ -9,6 +9,26 @@ from quantization.utils.binary_packer import binary_packer
 
 
 class LittleBitLinear(nn.Module):
+    # When False, state_dict() returns the full-precision latent U/V/U_R/V_R instead of the packed
+    # signs. Training checkpoints need this: the packed form keeps only sign(U), so a run resumed
+    # from it would restart from unrelated latents. Toggle with `LittleBitLinear.unpacked_state_dict()`.
+    pack_state_dict = True
+
+    @classmethod
+    def unpacked_state_dict(cls):
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            previous = cls.pack_state_dict
+            cls.pack_state_dict = False
+            try:
+                yield
+            finally:
+                cls.pack_state_dict = previous
+
+        return _ctx()
+
     def __quant_convert__(
         self,
         do_train: bool,
@@ -454,6 +474,8 @@ class LittleBitLinear(nn.Module):
         """Always return the state_dict in a binarized & packed format."""
         prefix = kwargs.get('prefix', '')
         state = super().state_dict(*args, **kwargs)
+        if not LittleBitLinear.pack_state_dict:
+            return state
 
         keys_to_remove = [k for k in state.keys() if k.startswith(prefix + 'U') or k.startswith(prefix + 'V')]
         for k in keys_to_remove:

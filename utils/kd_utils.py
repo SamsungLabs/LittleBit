@@ -16,6 +16,14 @@ class KDTrainer(Trainer):
         # self.teacher_model = self.teacher_model.eval()
         self.l2l_loss_scale = l2l_loss_scale
 
+    def _save_checkpoint(self, model, trial):
+        # Resumable checkpoints must hold the full-precision latent weights, not the packed signs
+        # used for the final model; otherwise --resume restarts from untrained latents.
+        from quantization.modules.littlebit import LittleBitLinear
+
+        with LittleBitLinear.unpacked_state_dict():
+            return super()._save_checkpoint(model, trial)
+
     def ce_loss(self, student_logits, teacher_logits):
         model_output_log_prob = F.log_softmax(student_logits, dim=-1)
         real_output_soft = F.softmax(teacher_logits, dim=-1)
