@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 from datasets import Dataset, DatasetDict
 from transformers import (AutoModelForCausalLM, DynamicCache, LlamaConfig, LlamaForCausalLM,
-                          Phi3Config, Phi3ForCausalLM, PreTrainedConfig, PreTrainedModel)
+                          Phi3Config, Phi3ForCausalLM, PretrainedConfig, PreTrainedModel)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -80,8 +80,8 @@ def test_get_training_arguments_warmup_compat_and_validation(tmp_path, monkeypat
 ])
 def test_from_pretrained_compat_kwargs_decoupled(monkeypatch, has_dtype, torch_dtype_prop, has_kernels, expected):
     for obj, name, present, value in (
-        (PreTrainedConfig, "dtype", has_dtype, None),
-        (PreTrainedConfig, "torch_dtype", torch_dtype_prop, property(lambda self: self.dtype)),
+        (PretrainedConfig, "dtype", has_dtype, None),
+        (PretrainedConfig, "torch_dtype", torch_dtype_prop, property(lambda self: self.dtype)),
         (PreTrainedModel, "set_use_kernels", has_kernels, lambda self, *a, **k: None),
     ):
         monkeypatch.setattr(obj, name, value, raising=False) if present else monkeypatch.delattr(obj, name, raising=False)
