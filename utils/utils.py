@@ -1,9 +1,9 @@
 def from_pretrained_compat_kwargs(torch_dtype):
-    from transformers import PreTrainedConfig, PreTrainedModel
+    from transformers import PretrainedConfig, PreTrainedModel
 
     use_dtype = (
-        hasattr(PreTrainedConfig, "dtype")
-        or isinstance(getattr(PreTrainedConfig, "torch_dtype", None), property)
+        hasattr(PretrainedConfig, "dtype")
+        or isinstance(getattr(PretrainedConfig, "torch_dtype", None), property)
     )
     kwargs = {"dtype": torch_dtype} if use_dtype else {"torch_dtype": torch_dtype}
     if hasattr(PreTrainedModel, "set_use_kernels"):
