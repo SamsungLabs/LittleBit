@@ -48,7 +48,8 @@ def _train_args(**overrides):
     return argparse.Namespace(**{
         "model_id": "tiny/model", "per_device_train_batch_size": 2, "gradient_accumulation_steps": 1,
         "warmup_ratio": 0.03, "num_train_epochs": 1, "lr": 2e-5, "adam_beta1": 0.9, "adam_beta2": 0.999,
-        "ds_config_path": None, "report": [], "run_name": "compat-test", "trust_remote_code": False, **overrides,
+        "ds_config_path": None, "save_steps": 0, "save_total_limit": 2, "report": [], "run_name": "compat-test",
+        "trust_remote_code": False, **overrides,
     })
 
 

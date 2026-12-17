@@ -1,3 +1,4 @@
+import contextlib
 import os
 import warnings
 
@@ -15,19 +16,14 @@ class LittleBitLinear(nn.Module):
     pack_state_dict = True
 
     @classmethod
+    @contextlib.contextmanager
     def unpacked_state_dict(cls):
-        import contextlib
-
-        @contextlib.contextmanager
-        def _ctx():
-            previous = cls.pack_state_dict
-            cls.pack_state_dict = False
-            try:
-                yield
-            finally:
-                cls.pack_state_dict = previous
-
-        return _ctx()
+        previous = cls.pack_state_dict
+        cls.pack_state_dict = False
+        try:
+            yield
+        finally:
+            cls.pack_state_dict = previous
 
     def __quant_convert__(
         self,
@@ -471,7 +467,7 @@ class LittleBitLinear(nn.Module):
         return packed_data
 
     def state_dict(self, *args, **kwargs):
-        """Always return the state_dict in a binarized & packed format."""
+        """Return the state_dict in a binarized & packed format unless pack_state_dict is False."""
         prefix = kwargs.get('prefix', '')
         state = super().state_dict(*args, **kwargs)
         if not LittleBitLinear.pack_state_dict:
