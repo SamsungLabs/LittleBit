@@ -1,13 +1,9 @@
 """Regression tests for main.save_artifacts (issue #39). Run with `python -m pytest tests`.
 
-They run offline on CPU with a tiny random Llama. main.py imports deepspeed; when it is not installed, a stub
-module stands in only while main.py is imported.
+They run offline on CPU with a tiny random Llama; DeepSpeed is not needed.
 """
 import argparse
 import contextlib
-import importlib
-import importlib.machinery
-import importlib.util
 import json
 import sys
 import types
@@ -19,25 +15,9 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import main  # noqa: E402
 from quantization.hub import LittleBitModel  # noqa: E402
 from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
-
-
-def _import_main():
-    stubbed = []
-    if importlib.util.find_spec("deepspeed") is None:
-        stub = types.ModuleType("deepspeed")
-        stub.__spec__ = importlib.machinery.ModuleSpec("deepspeed", None)
-        sys.modules["deepspeed"] = stub
-        stubbed.append("deepspeed")
-    try:
-        return importlib.import_module("main")
-    finally:
-        for name in stubbed:
-            sys.modules.pop(name, None)
-
-
-main = _import_main()
 
 QUANT_ARGS = dict(quant_func="STEBinary", quant_mod="LittleBitLinear", residual=False, split_dim=1024, eff_bit=1.0,
                   kv_factor=1.0, min_split_dim=8, use_itq=False, itq_n_iter=50)
@@ -106,7 +86,7 @@ def test_deepspeed_save_gathers_on_all_ranks_and_writes_only_on_main(tmp_path, m
         gathered.append((len(list(params)), modifier_rank))
         yield
 
-    monkeypatch.setattr(main.deepspeed, "zero", types.SimpleNamespace(GatheredParameters=fake_gathered), raising=False)
+    monkeypatch.setattr(main, "deepspeed", types.SimpleNamespace(zero=types.SimpleNamespace(GatheredParameters=fake_gathered)))
     model = _trained_model()
     if not is_main:
         for _, child in model.named_children():

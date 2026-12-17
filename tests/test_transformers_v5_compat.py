@@ -1,13 +1,9 @@
 """Regression tests for transformers 4.x and 5.x compatibility. Run with `python -m pytest tests`."""
 import argparse
 import hashlib
-import importlib
-import importlib.machinery
-import importlib.util
 import json
 import logging
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -21,27 +17,12 @@ from transformers import (AutoModelForCausalLM, DynamicCache, LlamaConfig, Llama
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import main  # noqa: E402
 from quantization.hub import LittleBitModel  # noqa: E402
 from quantization.modules.attention import PhiQKVSplitAttention  # noqa: E402
 from quantization.utils.quant_util import apply_littlebit_patch  # noqa: E402
 from utils import datautils  # noqa: E402
 from utils.utils import from_pretrained_compat_kwargs, prepare_model_for_training  # noqa: E402
-
-
-def _import_main():
-    stubbed = importlib.util.find_spec("deepspeed") is None
-    if stubbed:
-        stub = types.ModuleType("deepspeed")
-        stub.__spec__ = importlib.machinery.ModuleSpec("deepspeed", None)
-        sys.modules["deepspeed"] = stub
-    try:
-        return importlib.import_module("main")
-    finally:
-        if stubbed:
-            sys.modules.pop("deepspeed", None)
-
-
-main = _import_main()
 
 
 def _train_args(**overrides):

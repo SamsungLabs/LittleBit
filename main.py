@@ -11,8 +11,9 @@ from pathlib import Path
 
 try:
     import deepspeed
-except Exception:  # not installed, or unusable (e.g. Windows); only needed for the DeepSpeed paths
-    deepspeed = None
+    DEEPSPEED_IMPORT_ERROR = None
+except Exception as err:  # not installed, or unusable (e.g. on Windows); only the DeepSpeed paths need it
+    deepspeed, DEEPSPEED_IMPORT_ERROR = None, err
 import torch
 import torch.nn as nn
 from datasets import load_from_disk
@@ -169,43 +170,36 @@ def resolve_teacher_offload(args):
 
 
 def load_teacher_model(args, num_gpus, torch_dtype, config_path="configs/zero3_inference.json"):
-    if resolve_teacher_offload(args) == "accelerate":
-        if num_gpus and num_gpus > 1:
-            raise ValueError("--teacher_offload accelerate supports a single GPU only; use deepspeed for multi-GPU.")
-        from accelerate import cpu_offload
+    offload = resolve_teacher_offload(args)
+    load_kwargs = {"trust_remote_code": args.trust_remote_code, **from_pretrained_compat_kwargs(torch_dtype)}
+    if offload == "accelerate":
+        # Every process would keep its own CPU copy of the teacher.
+        if int(os.environ.get("WORLD_SIZE") or "1") > 1:
+            raise ValueError("--teacher_offload accelerate supports a single process only; use deepspeed for multi-GPU.")
+        load_kwargs["low_cpu_mem_usage"] = True
+    else:
+        if deepspeed is None:
+            raise ImportError("--teacher_offload deepspeed needs DeepSpeed; install it or use "
+                              "--teacher_offload accelerate.") from DEEPSPEED_IMPORT_ERROR
+        with open(config_path, 'r') as f:
+            config = json.load(f)
 
-        teacher_model = AutoModelForCausalLM.from_pretrained(
-            args.model_id,
-            torch_dtype=torch_dtype,
-            low_cpu_mem_usage=True,
-        )
-        teacher_model.eval()
-        for param in teacher_model.parameters():
-            param.requires_grad = False
-        teacher_model.config.use_cache = False
-        if num_gpus:
-            # Weights stay in CPU RAM and are moved to the GPU module by module during forward,
-            # mirroring zero3_inference.json's offload_param: cpu without torch.distributed.
-            cpu_offload(teacher_model, execution_device=torch.device("cuda", torch.cuda.current_device()))
-        return teacher_model
+        _ = HfDeepSpeedConfig(config)
 
-    if deepspeed is None:
-        raise ImportError("--teacher_offload deepspeed needs DeepSpeed; install it or use --teacher_offload accelerate.")
-
-    with open(config_path, 'r') as f:
-        config = json.load(f)
-
-    _ = HfDeepSpeedConfig(config)
-
-    teacher_model = AutoModelForCausalLM.from_pretrained(
-        args.model_id,
-        trust_remote_code=args.trust_remote_code,
-        **from_pretrained_compat_kwargs(torch_dtype),
-    )
+    teacher_model = AutoModelForCausalLM.from_pretrained(args.model_id, **load_kwargs)
     teacher_model.eval()
     for param in teacher_model.parameters():
         param.requires_grad = False
     teacher_model.config.use_cache = False
+
+    if offload == "accelerate":
+        if num_gpus:
+            from accelerate import cpu_offload
+
+            # Weights stay in CPU RAM and are moved to the GPU module by module during forward,
+            # mirroring zero3_inference.json's offload_param: cpu without torch.distributed.
+            cpu_offload(teacher_model, execution_device=torch.device("cuda", torch.cuda.current_device()))
+        return teacher_model
 
     teacher_model, _, _, _ = deepspeed.initialize(
         model=teacher_model,
