@@ -19,6 +19,7 @@ import torch.nn as nn
 from datasets import load_from_disk
 from transformers import default_data_collator
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, set_seed
+from transformers.trainer_utils import get_last_checkpoint
 from transformers.integrations.deepspeed import HfDeepSpeedConfig
 
 from quantization.utils import apply_littlebit_patch
@@ -79,6 +80,13 @@ def get_args():
     parser.add_argument("--ds_config_path", type=str, default=None)
     parser.add_argument("--teacher_offload", type=str, default="auto", choices=["auto", "deepspeed", "accelerate"],
                         help="How to keep the teacher in CPU RAM. auto: accelerate on Windows, deepspeed elsewhere.")
+    parser.add_argument("--save_steps", type=int, default=0,
+                        help="Save a resumable checkpoint every N optimizer steps (0 = only save at the end).")
+    parser.add_argument("--save_total_limit", type=int, default=2,
+                        help="Keep only the newest N checkpoints.")
+    parser.add_argument("--resume", type=str2bool, default=False,
+                        help="Continue from the newest checkpoint in save_dir/f_name if one exists. "
+                             "Requires a fixed --f_name so the run folder is the same each time.")
     parser.add_argument("--exp_name", type=str, default="LittleBit")
     parser.add_argument("--run_name", type=str, default="my_run")
     parser.add_argument("--report", nargs="+", default=["wandb"], choices=["wandb", "tensorboard"])
@@ -125,8 +133,9 @@ def get_training_arguments(args, save_dir):
         num_train_epochs=args.num_train_epochs,
         bf16=True,
         logging_steps=1,
-        save_strategy="no",
-        save_steps=10000,
+        save_strategy="steps" if args.save_steps > 0 else "no",
+        save_steps=args.save_steps if args.save_steps > 0 else 10000,
+        save_total_limit=args.save_total_limit,
         output_dir=save_dir,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
@@ -248,7 +257,17 @@ def main():
     logger.info(f"Setting trainer...")
     trainer = setup_trainer(model, teacher_model, tokenizer, datasets, training_args, args)
 
-    trainer.train()
+    resume_from = None
+    if args.resume:
+        if args.f_name is None:
+            raise ValueError("--resume True needs a fixed --f_name so the same run folder is reused.")
+        resume_from = get_last_checkpoint(save_dir)
+        if resume_from:
+            logger.info(f"Resuming from checkpoint {resume_from}")
+        else:
+            logger.info(f"No checkpoint found in {save_dir}; starting from step 0.")
+
+    trainer.train(resume_from_checkpoint=resume_from)
 
     save_artifacts(trainer, model, tokenizer, save_dir, args)
 
