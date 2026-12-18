@@ -88,8 +88,8 @@ def get_args():
                         help="Continue from the newest checkpoint in save_dir/f_name if one exists. "
                              "Requires a fixed --f_name so the run folder is the same each time.")
     parser.add_argument("--empty_cache_steps", type=int, default=0,
-                        help="Release cached GPU memory every N micro-steps (0 = never). Helps long runs on small GPUs "
-                             "where memory fragmentation slowly grows until VRAM spills or runs out.")
+                        help="Release cached GPU memory every N optimizer steps (0 = never). Helps long runs on small "
+                             "GPUs where memory fragmentation slowly grows until VRAM spills or runs out.")
     parser.add_argument("--exp_name", type=str, default="LittleBit")
     parser.add_argument("--run_name", type=str, default="my_run")
     parser.add_argument("--report", nargs="+", default=["wandb"], choices=["wandb", "tensorboard"])
@@ -125,6 +125,8 @@ def get_save_dir(args):
 def get_training_arguments(args, save_dir):
     if not math.isfinite(args.warmup_ratio) or not (0.0 <= args.warmup_ratio <= 1.0):
         raise ValueError(f"warmup_ratio must be in [0.0, 1.0], got {args.warmup_ratio}")
+    if args.empty_cache_steps < 0:
+        raise ValueError(f"empty_cache_steps must be >= 0, got {args.empty_cache_steps}")
     params = inspect.signature(TrainingArguments).parameters
     use_warmup_steps = "warmup_ratio" not in params or params["warmup_ratio"].default is None
     if use_warmup_steps and args.warmup_ratio >= 1.0:
@@ -139,7 +141,7 @@ def get_training_arguments(args, save_dir):
         save_strategy="steps" if args.save_steps > 0 else "no",
         save_steps=args.save_steps if args.save_steps > 0 else 10000,
         save_total_limit=args.save_total_limit,
-        torch_empty_cache_steps=args.empty_cache_steps if args.empty_cache_steps > 0 else None,
+        torch_empty_cache_steps=args.empty_cache_steps or None,
         output_dir=save_dir,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",

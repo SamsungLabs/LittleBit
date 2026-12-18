@@ -71,6 +71,14 @@ def test_get_training_arguments_warmup_compat_and_validation(tmp_path, monkeypat
     assert not any("warmup_ratio" in rec.getMessage() for rec in caplog.records)
 
 
+def test_get_training_arguments_empty_cache_steps(tmp_path, monkeypatch):
+    monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: True)
+    assert main.get_training_arguments(_train_args(empty_cache_steps=0), str(tmp_path)).torch_empty_cache_steps is None
+    assert main.get_training_arguments(_train_args(empty_cache_steps=5), str(tmp_path)).torch_empty_cache_steps == 5
+    with pytest.raises(ValueError, match="empty_cache_steps"):
+        main.get_training_arguments(_train_args(empty_cache_steps=-1), str(tmp_path))
+
+
 @pytest.mark.parametrize("has_dtype,torch_dtype_prop,has_kernels,expected", [
     (False, False, False, {"torch_dtype": torch.bfloat16}),
     (False, False, True, {"torch_dtype": torch.bfloat16, "use_kernels": False}),

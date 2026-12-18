@@ -4,6 +4,14 @@ import torch.utils.checkpoint
 from transformers import Trainer
 
 
+def _kl_sum(student_logits, teacher_logits):
+    return F.kl_div(
+        F.log_softmax(student_logits, dim=-1),
+        F.softmax(teacher_logits, dim=-1),
+        reduction="sum",
+    )
+
+
 class KDTrainer(Trainer):
     def __init__(self, teacher_model, l2l_loss_scale, *args, **kwargs):
         # Running sums of the two loss terms since the last log, reported on the logging_steps schedule.
@@ -26,24 +34,28 @@ class KDTrainer(Trainer):
             return super()._save_checkpoint(model, trial)
 
     @staticmethod
-    def _kl_sum(student_logits, teacher_logits):
-        model_output_log_prob = F.log_softmax(student_logits, dim=-1)
-        real_output_soft = F.softmax(teacher_logits, dim=-1)
-        return F.kl_div(model_output_log_prob, real_output_soft, reduction="sum")
-
-    def ce_loss(self, student_logits, teacher_logits, chunk_size=256):
-        # Same value as F.kl_div(..., reduction="batchmean"), but computed over chunks of sequence
-        # positions with activation checkpointing, so the full (seq x vocab) softmax / KL tensors
-        # are never held in memory at once. Cuts peak VRAM by several hundred MB on small GPUs.
-        total = 0
-        for i in range(0, student_logits.size(1), chunk_size):
-            total = total + torch.utils.checkpoint.checkpoint(
-                self._kl_sum,
-                student_logits[:, i:i + chunk_size],
-                teacher_logits[:, i:i + chunk_size],
-                use_reentrant=False,
+    def ce_loss(student_logits, teacher_logits, chunk_size=256):
+        if student_logits.shape != teacher_logits.shape:
+            raise ValueError(
+                f"student_logits and teacher_logits must have the same shape, "
+                f"got {tuple(student_logits.shape)} and {tuple(teacher_logits.shape)}"
             )
-        return total / student_logits.size(0)
+        # Chunk flattened tokens with activation checkpointing to avoid holding full (B, T, V)
+        # softmax/KL tensors in VRAM; split() avoids per-chunk full-size backward buffers.
+        vocab = student_logits.size(-1)
+        acc_dtype = torch.promote_types(student_logits.dtype, torch.float32)
+        total = None
+        for s_chunk, t_chunk in zip(
+            student_logits.reshape(-1, vocab).split(chunk_size, dim=0),
+            teacher_logits.reshape(-1, vocab).split(chunk_size, dim=0),
+            strict=True,
+        ):
+            chunk_loss = torch.utils.checkpoint.checkpoint(
+                _kl_sum, s_chunk, t_chunk, use_reentrant=False, preserve_rng_state=False
+            )
+            chunk_acc = chunk_loss.to(acc_dtype)
+            total = chunk_acc if total is None else total + chunk_acc
+        return (total / student_logits.size(0)).to(chunk_loss.dtype)
 
     def mse_loss(self, student_logits, teacher_logits):
         device_type = "cuda" if torch.cuda.is_available() else "cpu"
