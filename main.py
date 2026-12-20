@@ -87,6 +87,12 @@ def get_args():
     parser.add_argument("--resume", type=str2bool, default=False,
                         help="Continue from the newest checkpoint in save_dir/f_name if one exists. "
                              "Requires a fixed --f_name so the run folder is the same each time.")
+    parser.add_argument("--empty_cache_steps", type=int, default=0,
+                        help="Release cached GPU memory every N optimizer steps (0 = never). Helps long runs on small "
+                             "GPUs where memory fragmentation slowly grows until VRAM spills or runs out.")
+    parser.add_argument("--ce_chunk_size", type=int, default=0,
+                        help="Chunk KD KL loss into N flattened tokens with activation checkpointing (0 = disabled). "
+                             "Cuts peak VRAM on small GPUs or large vocabularies at a small recompute cost.")
     parser.add_argument("--exp_name", type=str, default="LittleBit")
     parser.add_argument("--run_name", type=str, default="my_run")
     parser.add_argument("--report", nargs="+", default=["wandb"], choices=["wandb", "tensorboard"])
@@ -122,6 +128,8 @@ def get_save_dir(args):
 def get_training_arguments(args, save_dir):
     if not math.isfinite(args.warmup_ratio) or not (0.0 <= args.warmup_ratio <= 1.0):
         raise ValueError(f"warmup_ratio must be in [0.0, 1.0], got {args.warmup_ratio}")
+    if args.empty_cache_steps < 0:
+        raise ValueError(f"empty_cache_steps must be >= 0, got {args.empty_cache_steps}")
     params = inspect.signature(TrainingArguments).parameters
     use_warmup_steps = "warmup_ratio" not in params or params["warmup_ratio"].default is None
     if use_warmup_steps and args.warmup_ratio >= 1.0:
@@ -136,6 +144,7 @@ def get_training_arguments(args, save_dir):
         save_strategy="steps" if args.save_steps > 0 else "no",
         save_steps=args.save_steps if args.save_steps > 0 else 10000,
         save_total_limit=args.save_total_limit,
+        torch_empty_cache_steps=args.empty_cache_steps or None,
         output_dir=save_dir,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
@@ -224,6 +233,7 @@ def setup_trainer(model, teacher_model, tokenizer, datasets, training_args, args
         model=model,
         teacher_model=teacher_model,
         l2l_loss_scale=args.l2l_loss_scale,
+        ce_chunk_size=args.ce_chunk_size,
         processing_class=tokenizer,
         train_dataset=datasets,
         args=training_args,

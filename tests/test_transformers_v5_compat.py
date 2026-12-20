@@ -29,7 +29,7 @@ def _train_args(**overrides):
     return argparse.Namespace(**{
         "model_id": "tiny/model", "per_device_train_batch_size": 2, "gradient_accumulation_steps": 1,
         "warmup_ratio": 0.03, "num_train_epochs": 1, "lr": 2e-5, "adam_beta1": 0.9, "adam_beta2": 0.999,
-        "ds_config_path": None, "save_steps": 0, "save_total_limit": 2, "report": [], "run_name": "compat-test",
+        "ds_config_path": None, "save_steps": 0, "save_total_limit": 2, "empty_cache_steps": 0, "report": [], "run_name": "compat-test",
         "trust_remote_code": False, **overrides,
     })
 
@@ -69,6 +69,14 @@ def test_get_training_arguments_warmup_compat_and_validation(tmp_path, monkeypat
         assert main.get_training_arguments(_train_args(warmup_ratio=0.0), str(tmp_path)).get_warmup_steps(100) == 0
         assert main.get_training_arguments(_train_args(warmup_ratio=0.05), str(tmp_path)).get_warmup_steps(100) == 5
     assert not any("warmup_ratio" in rec.getMessage() for rec in caplog.records)
+
+
+def test_get_training_arguments_empty_cache_steps(tmp_path, monkeypatch):
+    monkeypatch.setattr("transformers.training_args.is_torch_bf16_gpu_available", lambda: True)
+    assert main.get_training_arguments(_train_args(empty_cache_steps=0), str(tmp_path)).torch_empty_cache_steps is None
+    assert main.get_training_arguments(_train_args(empty_cache_steps=5), str(tmp_path)).torch_empty_cache_steps == 5
+    with pytest.raises(ValueError, match="empty_cache_steps"):
+        main.get_training_arguments(_train_args(empty_cache_steps=-1), str(tmp_path))
 
 
 @pytest.mark.parametrize("has_dtype,torch_dtype_prop,has_kernels,expected", [
