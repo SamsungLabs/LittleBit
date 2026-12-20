@@ -12,8 +12,42 @@ def _kl_sum(student_logits, teacher_logits):
     )
 
 
+def _ce_loss(student_logits, teacher_logits, chunk_size=0):
+    if chunk_size < 0:
+        raise ValueError(f"ce_chunk_size must be >= 0, got {chunk_size}")
+    if chunk_size == 0:
+        return F.kl_div(
+            F.log_softmax(student_logits, dim=-1),
+            F.softmax(teacher_logits, dim=-1),
+            reduction="batchmean",
+        )
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            f"student_logits and teacher_logits must have the same shape, "
+            f"got {tuple(student_logits.shape)} and {tuple(teacher_logits.shape)}"
+        )
+    # Chunk flattened tokens with activation checkpointing to avoid holding full (B, T, V)
+    # softmax/KL tensors in VRAM; split() avoids per-chunk full-size backward buffers.
+    vocab = student_logits.size(-1)
+    acc_dtype = torch.promote_types(student_logits.dtype, torch.float32)
+    total = None
+    for s_chunk, t_chunk in zip(
+        student_logits.reshape(-1, vocab).split(chunk_size, dim=0),
+        teacher_logits.reshape(-1, vocab).split(chunk_size, dim=0),
+        strict=True,
+    ):
+        chunk_loss = torch.utils.checkpoint.checkpoint(
+            _kl_sum, s_chunk, t_chunk, use_reentrant=False, preserve_rng_state=False
+        )
+        chunk_acc = chunk_loss.to(acc_dtype)
+        total = chunk_acc if total is None else total + chunk_acc
+    return (total / student_logits.size(0)).to(chunk_loss.dtype)
+
+
 class KDTrainer(Trainer):
-    def __init__(self, teacher_model, l2l_loss_scale, *args, **kwargs):
+    def __init__(self, teacher_model, l2l_loss_scale, *args, ce_chunk_size=0, **kwargs):
+        if ce_chunk_size < 0:
+            raise ValueError(f"ce_chunk_size must be >= 0, got {ce_chunk_size}")
         # Running sums of the two loss terms since the last log, reported on the logging_steps schedule.
         self._kd_log_sums = None
         self._kd_log_count = 0
@@ -24,6 +58,7 @@ class KDTrainer(Trainer):
         self.teacher_model = teacher_model
         # self.teacher_model = self.teacher_model.eval()
         self.l2l_loss_scale = l2l_loss_scale
+        self.ce_chunk_size = ce_chunk_size
 
     def _save_checkpoint(self, model, trial):
         # Resumable checkpoints must hold the full-precision latent weights, not the packed signs
@@ -33,29 +68,12 @@ class KDTrainer(Trainer):
         with LittleBitLinear.unpacked_state_dict():
             return super()._save_checkpoint(model, trial)
 
-    @staticmethod
-    def ce_loss(student_logits, teacher_logits, chunk_size=256):
-        if student_logits.shape != teacher_logits.shape:
-            raise ValueError(
-                f"student_logits and teacher_logits must have the same shape, "
-                f"got {tuple(student_logits.shape)} and {tuple(teacher_logits.shape)}"
-            )
-        # Chunk flattened tokens with activation checkpointing to avoid holding full (B, T, V)
-        # softmax/KL tensors in VRAM; split() avoids per-chunk full-size backward buffers.
-        vocab = student_logits.size(-1)
-        acc_dtype = torch.promote_types(student_logits.dtype, torch.float32)
-        total = None
-        for s_chunk, t_chunk in zip(
-            student_logits.reshape(-1, vocab).split(chunk_size, dim=0),
-            teacher_logits.reshape(-1, vocab).split(chunk_size, dim=0),
-            strict=True,
-        ):
-            chunk_loss = torch.utils.checkpoint.checkpoint(
-                _kl_sum, s_chunk, t_chunk, use_reentrant=False, preserve_rng_state=False
-            )
-            chunk_acc = chunk_loss.to(acc_dtype)
-            total = chunk_acc if total is None else total + chunk_acc
-        return (total / student_logits.size(0)).to(chunk_loss.dtype)
+    def ce_loss(self, student_logits, teacher_logits, chunk_size=None):
+        return _ce_loss(
+            student_logits,
+            teacher_logits,
+            chunk_size=self.ce_chunk_size if chunk_size is None else chunk_size,
+        )
 
     def mse_loss(self, student_logits, teacher_logits):
         device_type = "cuda" if torch.cuda.is_available() else "cpu"

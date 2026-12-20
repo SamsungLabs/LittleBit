@@ -90,6 +90,9 @@ def get_args():
     parser.add_argument("--empty_cache_steps", type=int, default=0,
                         help="Release cached GPU memory every N optimizer steps (0 = never). Helps long runs on small "
                              "GPUs where memory fragmentation slowly grows until VRAM spills or runs out.")
+    parser.add_argument("--ce_chunk_size", type=int, default=0,
+                        help="Chunk KD KL loss into N flattened tokens with activation checkpointing (0 = disabled). "
+                             "Cuts peak VRAM on small GPUs or large vocabularies at a small recompute cost.")
     parser.add_argument("--exp_name", type=str, default="LittleBit")
     parser.add_argument("--run_name", type=str, default="my_run")
     parser.add_argument("--report", nargs="+", default=["wandb"], choices=["wandb", "tensorboard"])
@@ -230,6 +233,7 @@ def setup_trainer(model, teacher_model, tokenizer, datasets, training_args, args
         model=model,
         teacher_model=teacher_model,
         l2l_loss_scale=args.l2l_loss_scale,
+        ce_chunk_size=args.ce_chunk_size,
         processing_class=tokenizer,
         train_dataset=datasets,
         args=training_args,

@@ -97,6 +97,7 @@ Adjust the command for common setups:
 - To log locally without Weights & Biases, set `--report tensorboard`.
 - To load a model repository that requires custom code, pass `--trust_remote_code True`.
 - To reuse a prepacked `Dataset.save_to_disk` directory instead of the tokenizer-hash cache, pass `--dataset_dir /path/to/dataset`.
+- To lower peak VRAM on small GPUs, pass `--ce_chunk_size 256` to chunk the KD KL loss at a small recompute cost, and `--empty_cache_steps N` to clear cached GPU memory every `N` optimizer steps. Both default to `0`.
 
 ## Evaluate a checkpoint
 
